@@ -26,6 +26,7 @@ import {
 } from 'src/enum.js';
 import { AssetJobRepository } from 'src/repositories/asset-job.repository.js';
 import { BoundingBox } from 'src/repositories/machine-learning.repository.js';
+import { getRelativeEncodedVideoPath, getRelativePersonThumbnailPath } from 'src/s3/storage-keys.js';
 import { BaseService } from 'src/services/base.service.js';
 import type {
   AudioStreamInfo,
@@ -162,7 +163,14 @@ export class MediaService extends BaseService {
       return JobStatus.Failed;
     }
 
-    const generated = await this.generateEditedThumbnails(asset, config);
+    // fork: stage an S3 original locally, and upload generated files to S3 when thumbs live there (FORK.md)
+    await using original = await this.backendMedia.ensureLocalFile(asset.originalPath);
+    const localAsset = { ...asset, originalPath: original.localPath };
+
+    const generated = await this.generateEditedThumbnails(localAsset, config);
+    if (generated) {
+      await this.backendMedia.persistImageFiles(asset, generated.files);
+    }
     await this.syncFiles(
       asset.files.filter((file) => file.isEdited),
       generated?.files ?? [],
@@ -170,7 +178,7 @@ export class MediaService extends BaseService {
 
     let thumbhash: Buffer | undefined = generated?.thumbhash;
     if (!thumbhash) {
-      const { info, data, colorspace } = await this.extractOriginalImage(asset, config.image);
+      const { info, data, colorspace } = await this.extractOriginalImage(localAsset, config.image);
 
       thumbhash = await this.mediaRepository.generateThumbhash(
         { data, info },
@@ -203,22 +211,27 @@ export class MediaService extends BaseService {
       return JobStatus.Skipped;
     }
 
+    // fork: stage an S3 original locally, and upload generated files to S3 when thumbs live there (FORK.md)
+    await using original = await this.backendMedia.ensureLocalFile(asset.originalPath);
+    const localAsset = { ...asset, originalPath: original.localPath };
+
     let generated: Awaited<ReturnType<MediaService['generateImageThumbnails']>>;
     if (asset.type === AssetType.Video || asset.originalFileName.toLowerCase().endsWith('.gif')) {
       this.logger.verbose(`Thumbnail generation for video ${id} ${asset.originalPath}`);
-      generated = await this.generateVideoThumbnails(asset, config);
+      generated = await this.generateVideoThumbnails(localAsset, config);
     } else if (asset.type === AssetType.Image) {
       this.logger.verbose(`Thumbnail generation for image ${id} ${asset.originalPath}`);
-      generated = await this.generateImageThumbnails(asset, config);
+      generated = await this.generateImageThumbnails(localAsset, config);
     } else {
       this.logger.warn(`Skipping thumbnail generation for asset ${id}: ${asset.type} is not an image or video`);
       return JobStatus.Skipped;
     }
 
-    const editedGenerated = await this.generateEditedThumbnails(asset, config);
+    const editedGenerated = await this.generateEditedThumbnails(localAsset, config);
     if (editedGenerated) {
       generated.files.push(...editedGenerated.files);
     }
+    await this.backendMedia.persistImageFiles(asset, generated.files);
 
     await this.syncFiles(asset.files, generated.files);
     const thumbhash = editedGenerated?.thumbhash || generated.thumbhash;
@@ -406,13 +419,19 @@ export class MediaService extends BaseService {
       return JobStatus.Failed;
     }
 
-    const { x1, y1, x2, y2, oldWidth, oldHeight, exifOrientation, previewPath, originalPath } = data;
+    const { x1, y1, x2, y2, oldWidth, oldHeight, exifOrientation } = data;
+    if (data.type === AssetType.Video && !data.previewPath) {
+      this.logger.error(`Could not generate person thumbnail for video ${personGroupId}: missing preview path`);
+      return JobStatus.Failed;
+    }
+    // fork: stage the one source file this reads (FORK.md)
+    await using source = await this.backendMedia.ensureLocalFile(
+      data.type === AssetType.Video ? data.previewPath! : data.originalPath,
+    );
+    const previewPath = source.localPath;
+    const originalPath = source.localPath;
     let inputImage: string | Buffer;
     if (data.type === AssetType.Video) {
-      if (!previewPath) {
-        this.logger.error(`Could not generate person thumbnail for video ${personGroupId}: missing preview path`);
-        return JobStatus.Failed;
-      }
       inputImage = previewPath;
     } else if (image.extractEmbedded && mimeTypes.isRaw(originalPath)) {
       const extracted = await this.extractImage(originalPath, image.preview.size);
@@ -454,7 +473,14 @@ export class MediaService extends BaseService {
     };
 
     await this.mediaRepository.generateThumbnail(decoded, thumbnailOptions, thumbnailPath);
-    await this.personRepository.update({ ownerId, personGroupId, thumbnailPath });
+    // fork: upload to S3 when thumbs live there (FORK.md)
+    const storedPath = await this.backendMedia.persistFile(
+      StorageFolder.Thumbnails,
+      thumbnailPath,
+      getRelativePersonThumbnailPath({ ownerId, personGroupId }),
+      'image/jpeg',
+    );
+    await this.personRepository.update({ ownerId, personGroupId, thumbnailPath: storedPath });
 
     return JobStatus.Success;
   }
@@ -565,7 +591,6 @@ export class MediaService extends BaseService {
       return JobStatus.Failed;
     }
 
-    const input = asset.originalPath;
     const output = StorageCore.getEncodedVideoPath(asset);
     this.storageCore.ensureFolders(output);
 
@@ -595,6 +620,9 @@ export class MediaService extends BaseService {
       return JobStatus.Skipped;
     }
 
+    // fork: stage an S3 original locally, once transcoding is known to be needed (FORK.md)
+    await using original = await this.backendMedia.ensureLocalFile(asset.originalPath);
+    const input = original.localPath;
     const command = BaseConfig.create(ffmpeg, this.videoInterfaces).getCommand(target, videoStream, audioStream);
     if (ffmpeg.accel === TranscodeHardwareAcceleration.Disabled) {
       this.logger.log(`Transcoding video ${asset.id} without hardware acceleration`);
@@ -638,7 +666,13 @@ export class MediaService extends BaseService {
     await this.assetRepository.upsertFile({
       assetId: asset.id,
       type: AssetFileType.EncodedVideo,
-      path: output,
+      // fork: upload to S3 when encoded videos live there (FORK.md)
+      path: await this.backendMedia.persistFile(
+        StorageFolder.EncodedVideo,
+        output,
+        getRelativeEncodedVideoPath(asset),
+        'video/mp4',
+      ),
       isEdited: false,
     });
 

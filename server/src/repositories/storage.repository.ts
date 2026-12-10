@@ -19,6 +19,7 @@ import { createGunzip, createGzip } from 'node:zlib';
 import picomatch from 'picomatch';
 import { CrawlOptionsDto, WalkOptionsDto } from 'src/dtos/library.dto.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { createSerialZipAppender } from 'src/s3/zip.js';
 import { mimeTypes } from 'src/utils/mime-types.js';
 
 export interface WatchEvents {
@@ -39,7 +40,7 @@ export interface ImmichReadStream {
 }
 
 export interface ImmichZipStream extends ImmichReadStream {
-  addFile: (inputPath: string, filename: string) => void;
+  addFile: (input: string | Readable, filename: string) => void; // fork: or an S3 object stream (FORK.md)
   finalize: () => Promise<void>;
 }
 
@@ -102,11 +103,8 @@ export class StorageRepository {
   createZipStream(): ImmichZipStream {
     const archive = new ZipArchive({ store: true });
 
-    const addFile = (input: string, filename: string) => {
-      archive.file(input, { name: filename, mode: 0o644 });
-    };
-
-    const finalize = () => archive.finalize();
+    // fork: entries are added one at a time, so an S3 entry holds a socket only while archived (FORK.md)
+    const { addFile, finalize } = createSerialZipAppender(archive, this.logger);
 
     return { stream: archive, addFile, finalize };
   }

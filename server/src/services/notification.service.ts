@@ -450,6 +450,13 @@ export class NotificationService extends BaseService {
       return JobStatus.Skipped;
     }
 
+    // fork: an attachment may be an S3 key, which the mailer cannot read: stage it until the mail is sent.
+    // Job data is a fresh copy per run, so rewriting the paths in place is local to this send (FORK.md)
+    await using staged = new AsyncDisposableStack();
+    for (const attachment of data.imageAttachments ?? []) {
+      attachment.path = staged.use(await this.backendMedia.ensureLocalFile(attachment.path)).localPath;
+    }
+
     const { to, subject, html, text: plain } = data;
     const response = await this.emailRepository.sendEmail({
       to,

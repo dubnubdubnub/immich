@@ -22,6 +22,7 @@ import {
   LogLevel,
   QueueName,
 } from 'src/enum.js';
+import { S3StorageEnv, getS3StorageEnv } from 'src/s3/s3.config.js';
 import type { VectorExtension } from 'src/types.js';
 
 export interface EnvData {
@@ -114,7 +115,7 @@ export interface EnvData {
   storage: {
     ignoreMountCheckErrors: boolean;
     mediaLocation?: string;
-  };
+  } & S3StorageEnv; // fork: S3 storage (FORK.md)
 
   workers: ImmichWorker[];
 
@@ -394,6 +395,7 @@ const getEnv = (): EnvData => {
     storage: {
       ignoreMountCheckErrors: !!dto.IMMICH_IGNORE_MOUNT_CHECK_ERRORS,
       mediaLocation: dto.IMMICH_MEDIA_LOCATION,
+      ...getS3StorageEnv(dto), // fork: S3 storage (FORK.md)
     },
 
     telemetry: {

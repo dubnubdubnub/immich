@@ -35,6 +35,7 @@ import { AssetUploadInterceptor } from 'src/middleware/asset-upload.interceptor.
 import { Auth, Authenticated, FileResponse } from 'src/middleware/auth.guard.js';
 import { FileUploadInterceptor, getFiles } from 'src/middleware/file-upload.interceptor.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
+import { isBackendMediaResponse } from 'src/s3/media-response.js';
 import { AssetMediaService } from 'src/services/asset-media.service.js';
 import type { UploadFiles } from 'src/types.js';
 import { ImmichFileResponse, sendFile } from 'src/utils/file.js';
@@ -101,10 +102,12 @@ export class AssetMediaController {
     @Auth() auth: AuthDto,
     @Param() { id }: UUIDParamDto,
     @Query() dto: AssetDownloadOriginalDto,
+    @Req() req: Request,
     @Res() res: Response,
     @Next() next: NextFunction,
   ) {
-    await sendFile(res, next, () => this.service.downloadOriginal(auth, id, dto), this.logger);
+    // fork: forward Range to an S3 proxy read; read off the request, as @Headers() would change the OpenAPI spec
+    await sendFile(res, next, () => this.service.downloadOriginal(auth, id, dto, req.headers.range), this.logger);
   }
 
   @Get(':id/thumbnail')
@@ -136,7 +139,8 @@ export class AssetMediaController {
 
     const viewThumbnailRes = await this.service.viewThumbnail(auth, id, dto);
 
-    if (viewThumbnailRes instanceof ImmichFileResponse) {
+    // fork: a backend may also answer with a redirect or stream response (FORK.md)
+    if (viewThumbnailRes instanceof ImmichFileResponse || isBackendMediaResponse(viewThumbnailRes)) {
       await sendFile(res, next, () => Promise.resolve(viewThumbnailRes), this.logger);
     } else {
       // viewThumbnailRes is a AssetMediaRedirectResponse
@@ -171,10 +175,12 @@ export class AssetMediaController {
   async playAssetVideo(
     @Auth() auth: AuthDto,
     @Param() { id }: UUIDParamDto,
+    @Req() req: Request,
     @Res() res: Response,
     @Next() next: NextFunction,
   ) {
-    await sendFile(res, next, () => this.service.playbackVideo(auth, id), this.logger);
+    // fork: forward Range to an S3 proxy read (FORK.md)
+    await sendFile(res, next, () => this.service.playbackVideo(auth, id, req.headers.range), this.logger);
   }
 
   @Post('bulk-upload-check')

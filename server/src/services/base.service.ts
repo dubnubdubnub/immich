@@ -65,6 +65,7 @@ import { ViewRepository } from 'src/repositories/view-repository.js';
 import { WebAuthnRepository } from 'src/repositories/webauthn.repository.js';
 import { WebsocketRepository } from 'src/repositories/websocket.repository.js';
 import { WorkflowRepository } from 'src/repositories/workflow.repository.js';
+import { BackendMediaServer } from 'src/s3/backend-media-server.js';
 import { UserTable } from 'src/schema/tables/user.table.js';
 import type { LoginDetails } from 'src/services/auth.service.js';
 import type { ClassConstructor } from 'src/types.js';
@@ -216,6 +217,17 @@ export class BaseService {
       systemMetadataRepository,
       this.logger,
     );
+  }
+
+  // fork: S3 storage (FORK.md). Built on first use so services that never touch media pay nothing.
+  private _backendMedia?: BackendMediaServer;
+  protected get backendMedia(): BackendMediaServer {
+    return (this._backendMedia ??= new BackendMediaServer({
+      assetRepository: this.assetRepository,
+      jobRepository: this.jobRepository,
+      logger: this.logger,
+      storageRepository: this.storageRepository,
+    }));
   }
 
   static create<T extends ClassConstructor<typeof BaseService>>(Service: T, ctx: BaseService) {

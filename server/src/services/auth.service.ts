@@ -388,11 +388,15 @@ export class AuthService extends BaseService {
       const data = await this.oauthRepository.getProfilePicture(url);
 
       const config = await this.getConfig({ withCache: true });
-      const profileImagePath = await generateProfileImage(
-        { media: this.mediaRepository, crypto: this.cryptoRepository, storageCore: this.storageCore },
-        config,
+      // fork: persistProfileImage uploads it when profiles live in S3 (FORK.md)
+      const profileImagePath = await this.backendMedia.persistProfileImage(
         user.id,
-        Buffer.from(data),
+        await generateProfileImage(
+          { media: this.mediaRepository, crypto: this.cryptoRepository, storageCore: this.storageCore },
+          config,
+          user.id,
+          Buffer.from(data),
+        ),
       );
 
       await this.userRepository.update(user.id, { profileImagePath, profileChangedAt: new Date() });

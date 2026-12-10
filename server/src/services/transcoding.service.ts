@@ -16,6 +16,8 @@ import { StorageCore } from 'src/cores/storage.core.js';
 import { OnEvent, OnJob } from 'src/decorators.js';
 import { DatabaseLock, ImmichWorker, JobName, QueueName, TranscodeTarget } from 'src/enum.js';
 import type { ArgOf } from 'src/repositories/event.repository.js';
+import type { LocalFile } from 'src/s3/backend-media-server.js';
+import { isS3Key } from 'src/s3/storage-backends.js';
 import { BaseService } from 'src/services/base.service.js';
 import type { VideoInterfaces } from 'src/types.js';
 import { isVideoStreamSessionPkConstraint } from 'src/utils/database.js';
@@ -25,6 +27,8 @@ type Session = {
   assetId: string;
   expiresAt: Date;
   id: string;
+  // fork: ffmpeg's local input, staged once per session from an S3 original; released in onSessionEnd (FORK.md)
+  input: Promise<LocalFile> | null;
   lastActivityTime: Date;
   lastClientRequestedSegment: number | null;
   lastCompletedSegment: number | null;
@@ -71,6 +75,7 @@ export class TranscodingService extends BaseService {
         assetId,
         expiresAt,
         id: sessionId,
+        input: null,
         lastActivityTime: new Date(),
         lastClientRequestedSegment: null,
         lastCompletedSegment: null,
@@ -104,8 +109,24 @@ export class TranscodingService extends BaseService {
       this.cleanupInterval = null;
     }
     this.stopTranscode(session);
+    await this.cleanupSessionInput(session);
     await this.removeSessionDir(session);
     await this.videoStreamRepository.deleteSession(sessionId);
+  }
+
+  // fork: null-safe and idempotent; a failed download left no temp file (FORK.md)
+  private async cleanupSessionInput(session: Session) {
+    const input = session.input;
+    session.input = null;
+    if (!input) {
+      return;
+    }
+    try {
+      const { cleanup } = await input;
+      await cleanup();
+    } catch (error) {
+      this.logger.warn(`Failed to clean up local input for HLS session ${session.id}: ${error}`);
+    }
   }
 
   @OnEvent({ name: 'HlsHeartbeat', server: true, workers: [ImmichWorker.Microservices] })
@@ -191,6 +212,30 @@ export class TranscodingService extends BaseService {
       return;
     }
 
+    // fork: stage an S3 original once for the whole session, shared by seek/variant restarts (FORK.md)
+    let localInputPath = asset.originalPath;
+    if (isS3Key(asset.originalPath)) {
+      try {
+        session.input ??= this.backendMedia.ensureLocalFile(asset.originalPath);
+        ({ localPath: localInputPath } = await session.input);
+      } catch (error: any) {
+        this.logger.error(
+          `Failed to prepare local input for HLS transcoding of asset ${session.assetId}: ${error?.message ?? error}`,
+        );
+        session.input = null;
+        await this.failSession(session, 'Failed to prepare video for streaming');
+        return;
+      }
+      // the session may have ended or moved on while the original was downloading
+      if (
+        this.sessions.get(session.id) !== session ||
+        session.variantIndex !== variantIndex ||
+        session.startSegment !== startSegment
+      ) {
+        return;
+      }
+    }
+
     const variant = HLS_VARIANTS[variantIndex];
     if (!variant) {
       this.logger.error(`Variant ${variantIndex} out of range for asset ${session.assetId}`);
@@ -238,7 +283,7 @@ export class TranscodingService extends BaseService {
     const args = config.getHlsCommand(
       {
         initFilename: 'init.mp4',
-        inputPath: asset.originalPath,
+        inputPath: localInputPath,
         packetCount: asset.packets.packetCount,
         playlistFilename: join(variantDir, 'playlist.m3u8'),
         seekSeconds,

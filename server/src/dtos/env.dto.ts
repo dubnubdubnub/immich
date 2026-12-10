@@ -1,5 +1,6 @@
 import z from 'zod';
 import { ImmichEnvironmentSchema, LogFormatSchema, LogLevelSchema } from 'src/enum.js';
+import { S3EnvSchemaExtension } from 'src/s3/s3.config.js';
 import { IsIPRange } from 'src/validation.js';
 
 // TODO import from sql-tools once the swagger plugin supports external enums
@@ -50,6 +51,7 @@ export const EnvSchema = z
     IMMICH_LOG_LEVEL: LogLevelSchema.optional(),
     IMMICH_LOG_FORMAT: LogFormatSchema.optional(),
     IMMICH_MEDIA_LOCATION: absolutePath,
+    ...S3EnvSchemaExtension, // fork: S3 storage (FORK.md)
     IMMICH_MICROSERVICES_METRICS_PORT: z.coerce.number().int().optional(),
     IMMICH_ALLOW_EXTERNAL_PLUGINS: stringBool.optional(),
     IMMICH_PLUGINS_INSTALL_FOLDER: absolutePath,

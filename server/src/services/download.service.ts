@@ -10,6 +10,8 @@ import {
 } from 'src/dtos/download.dto.js';
 import { Permission } from 'src/enum.js';
 import { ImmichReadStream } from 'src/repositories/storage.repository.js';
+import { isS3Key } from 'src/s3/storage-backends.js';
+import { LazyBackendReadable, destroyAll } from 'src/s3/zip.js';
 import { BaseService } from 'src/services/base.service.js';
 import { HumanReadableSize } from 'src/utils/bytes.js';
 import { getFileNameWithoutExtension, getFilenameExtension } from 'src/utils/file.js';
@@ -95,6 +97,9 @@ export class DownloadService extends BaseService {
     const assets = await this.assetRepository.getForOriginals(dto.assetIds, edited);
     const assetMap = new Map(assets.map((asset) => [asset.id, asset]));
     const paths: Record<string, number> = {};
+    // fork: S3 entries still unread when the archive closes are torn down (FORK.md)
+    const lazies: LazyBackendReadable[] = [];
+    zip.stream.once('close', () => destroyAll(lazies));
 
     for (const assetId of dto.assetIds) {
       const asset = assetMap.get(assetId);
@@ -115,6 +120,14 @@ export class DownloadService extends BaseService {
       }
 
       let realpath = editedPath || originalPath;
+
+      // fork: an S3 key is archived from the bucket, one object at a time (FORK.md)
+      if (isS3Key(realpath)) {
+        const lazy = new LazyBackendReadable(this.backendMedia.backendFor(realpath), realpath);
+        lazies.push(lazy);
+        zip.addFile(lazy, filename);
+        continue;
+      }
 
       try {
         realpath = await this.storageRepository.realpath(realpath);

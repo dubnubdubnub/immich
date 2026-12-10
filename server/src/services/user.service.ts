@@ -14,11 +14,12 @@ import { UserAdminResponseDto, UserResponseDto, UserUpdateMeDto, mapUser, mapUse
 import { CacheControl, JobName, JobStatus, QueueName, StorageFolder, UserMetadataKey } from 'src/enum.js';
 import type { ArgOf } from 'src/repositories/event.repository.js';
 import { UserFindOptions } from 'src/repositories/user.repository.js';
+import { deleteUserS3Prefixes } from 'src/s3/storage-keys.js';
 import { UserTable } from 'src/schema/tables/user.table.js';
 import { BaseService } from 'src/services/base.service.js';
 import { getCalendarHeatmap } from 'src/services/shared/user-methods.js';
 import type { JobOf, UserMetadataItem } from 'src/types.js';
-import { ImmichFileResponse } from 'src/utils/file.js';
+import { ImmichMediaResponse } from 'src/utils/file.js';
 import { mimeTypes } from 'src/utils/mime-types.js';
 import { findOrFail } from 'src/utils/misc.js';
 import { getPreferences, getPreferencesPartial, mergePreferences } from 'src/utils/preferences.js';
@@ -118,6 +119,8 @@ export class UserService extends BaseService {
       throw new BadRequestException('Unable to process profile image', { cause: error });
     }
 
+    profileImagePath = await this.backendMedia.persistProfileImage(auth.user.id, profileImagePath); // fork (FORK.md)
+
     const user = await this.userRepository.update(auth.user.id, {
       profileImagePath,
       profileChangedAt: new Date(),
@@ -142,18 +145,19 @@ export class UserService extends BaseService {
     await this.jobRepository.queue({ name: JobName.FileDelete, data: { files: [user.profileImagePath] } });
   }
 
-  async getProfileImage(id: string): Promise<ImmichFileResponse> {
+  async getProfileImage(id: string): Promise<ImmichMediaResponse> {
     const user = await this.userRepository.get(id, {});
     if (!user || !user.profileImagePath) {
       this.logger.debug('User or profile image not found');
       throw new NotFoundException();
     }
 
-    return new ImmichFileResponse({
-      path: user.profileImagePath,
-      contentType: mimeTypes.lookup(user.profileImagePath),
-      cacheControl: CacheControl.None,
-    });
+    // fork: served from the backend that holds it (FORK.md)
+    return this.backendMedia.serveFromBackend(
+      user.profileImagePath,
+      mimeTypes.lookup(user.profileImagePath),
+      CacheControl.None,
+    );
   }
 
   async getLicense(auth: AuthDto): Promise<LicenseResponseDto> {
@@ -287,6 +291,8 @@ export class UserService extends BaseService {
       this.logger.warn(`Removing user from filesystem: ${folder}`);
       await this.storageRepository.unlinkDir(folder, { recursive: true, force: true });
     }
+
+    await deleteUserS3Prefixes(user, this.logger); // fork: the same folders' S3 keys (FORK.md)
 
     this.logger.warn(`Removing user from database: ${user.id}`);
     await this.albumRepository.deleteAll(user.id);

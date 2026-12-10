@@ -4,7 +4,6 @@ import { Insertable } from 'kysely';
 import { isUndefined, omitBy, pick } from 'lodash-es';
 import { DateTime, Duration } from 'luxon';
 import { Stats } from 'node:fs';
-import { constants } from 'node:fs/promises';
 import { join, parse } from 'node:path';
 import { StorageCore } from 'src/cores/storage.core.js';
 import { Asset, AssetFile } from 'src/database.js';
@@ -25,6 +24,7 @@ import {
 import type { ArgOf } from 'src/repositories/event.repository.js';
 import { ReverseGeocodeResult } from 'src/repositories/map.repository.js';
 import { ImmichTags } from 'src/repositories/metadata.repository.js';
+import { getMotionVideoPath } from 'src/s3/storage-keys.js';
 import { AssetExifTable } from 'src/schema/tables/asset-exif.table.js';
 import { AssetFaceTable } from 'src/schema/tables/asset-face.table.js';
 import { BaseService } from 'src/services/base.service.js';
@@ -236,9 +236,19 @@ export class MetadataService extends BaseService {
       return;
     }
 
+    // fork: exiftool reads local files: stage an S3 original and sidecar (FORK.md)
+    await using original = await this.backendMedia.ensureLocalFile(asset.originalPath, { mtime: asset.fileModifiedAt });
+    const { sidecarFile } = getAssetFiles(asset.files);
+    await using sidecar = sidecarFile ? await this.backendMedia.ensureLocalFile(sidecarFile.path) : undefined;
+    const localAsset = {
+      ...asset,
+      originalPath: original.localPath,
+      files: asset.files.map((file) => (sidecar && file === sidecarFile ? { ...file, path: sidecar.localPath } : file)),
+    };
+
     const [exifResult, stats] = await Promise.all([
-      this.getExifTags(asset),
-      this.storageRepository.stat(asset.originalPath),
+      this.getExifTags(localAsset),
+      this.storageRepository.stat(localAsset.originalPath),
     ]);
     const { tags: exifTags, audio, video, packets, format } = exifResult;
     this.logger.verbose('Exif Tags', exifTags);
@@ -395,7 +405,7 @@ export class MetadataService extends BaseService {
     );
 
     if (this.isMotionPhoto(asset, exifTags)) {
-      tasks.push(() => this.applyMotionPhotos(asset, exifTags, dates, stats));
+      tasks.push(() => this.applyMotionPhotos(asset, exifTags, dates, stats, localAsset.originalPath));
     }
 
     if (isFaceImportEnabled(metadata) && this.hasTaggedFaces(exifTags)) {
@@ -437,7 +447,7 @@ export class MetadataService extends BaseService {
 
     let sidecarPath = null;
     for (const candidate of this.getSidecarCandidates(asset)) {
-      const isExists = await this.storageRepository.checkFileExists(candidate, constants.R_OK);
+      const isExists = await this.backendMedia.exists(candidate, { readable: true }); // fork: S3 keys (FORK.md)
       if (!isExists) {
         continue;
       }
@@ -522,7 +532,8 @@ export class MetadataService extends BaseService {
       return JobStatus.Skipped;
     }
 
-    await this.metadataRepository.writeTags(sidecarPath, exif);
+    // fork: an S3 sidecar is written locally and uploaded (FORK.md)
+    await this.backendMedia.writeSidecar(sidecarPath, (path) => this.metadataRepository.writeTags(path, exif));
 
     if (asset.files.length === 0) {
       await this.assetRepository.upsertFile({ assetId: id, type: AssetFileType.Sidecar, path: sidecarPath });
@@ -670,7 +681,13 @@ export class MetadataService extends BaseService {
     return asset.type === AssetType.Image && !!(tags.MotionPhoto || tags.MicroVideo);
   }
 
-  private async applyMotionPhotos(asset: Asset, tags: ImmichTags, dates: Dates, stats: Stats) {
+  private async applyMotionPhotos(
+    asset: Asset,
+    tags: ImmichTags,
+    dates: Dates,
+    stats: Stats,
+    localOriginalPath = asset.originalPath, // fork: the staged copy of an S3 original (FORK.md)
+  ) {
     const isMotionPhoto = tags.MotionPhoto;
     const isMicroVideo = tags.MicroVideo;
     const videoOffset = tags.MicroVideoOffset;
@@ -709,11 +726,11 @@ export class MetadataService extends BaseService {
       // Samsung MotionPhoto video extraction
       //     HEIC-encoded
       if (hasMotionPhotoVideo) {
-        video = await this.metadataRepository.extractBinaryTag(asset.originalPath, 'MotionPhotoVideo');
+        video = await this.metadataRepository.extractBinaryTag(localOriginalPath, 'MotionPhotoVideo');
       }
       //     JPEG-encoded; HEIC also contains these tags, so this conditional must come second
       else if (hasEmbeddedVideoFile) {
-        video = await this.metadataRepository.extractBinaryTag(asset.originalPath, 'EmbeddedVideoFile');
+        video = await this.metadataRepository.extractBinaryTag(localOriginalPath, 'EmbeddedVideoFile');
       }
       // Default video extraction
       else {
@@ -724,7 +741,7 @@ export class MetadataService extends BaseService {
           return;
         }
 
-        video = await this.storageRepository.readFile(asset.originalPath, {
+        video = await this.storageRepository.readFile(localOriginalPath, {
           buffer: Buffer.alloc(length),
           position,
           length,
@@ -749,7 +766,7 @@ export class MetadataService extends BaseService {
             checksum,
             checksumAlgorithm: ChecksumAlgorithm.sha1File,
             ownerId: asset.ownerId,
-            originalPath: StorageCore.getAndroidMotionPath(asset, motionAssetId),
+            originalPath: getMotionVideoPath(asset, motionAssetId), // fork: beside an S3 original (FORK.md)
             originalFileName: `${parse(asset.originalFileName).name}.mp4`,
             visibility: AssetVisibility.Hidden,
           });
@@ -808,10 +825,9 @@ export class MetadataService extends BaseService {
       }
 
       // write extracted motion video to disk, especially if the encoded-video folder has been deleted
-      const isExistsOnDisk = await this.storageRepository.checkFileExists(motionAsset.originalPath);
-      if (!isExistsOnDisk) {
-        this.storageCore.ensureFolders(motionAsset.originalPath);
-        await this.storageRepository.createFile(motionAsset.originalPath, video);
+      // fork: the motion video may be an S3 key (FORK.md)
+      const isWritten = await this.backendMedia.writeFileIfMissing(motionAsset.originalPath, video, 'video/mp4');
+      if (isWritten) {
         this.logger.log(`Wrote motion photo video to ${motionAsset.originalPath}`);
 
         await this.handleMetadataExtraction({ id: motionAsset.id });

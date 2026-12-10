@@ -263,11 +263,12 @@ export class AssetService extends BaseService {
     }
 
     const { sidecarFile: targetFile } = getAssetFiles(targetAsset.files ?? []);
+    // fork: either sidecar may be an S3 key (FORK.md)
     if (targetFile?.path) {
-      await this.storageRepository.unlink(targetFile.path);
+      await this.backendMedia.deleteFile(targetFile.path);
     }
 
-    await this.storageRepository.copyFile(sourceFile.path, `${targetAsset.originalPath}.xmp`);
+    await this.backendMedia.copyFile(sourceFile.path, `${targetAsset.originalPath}.xmp`);
     await this.assetRepository.upsertFile({
       assetId: targetAsset.id,
       path: `${targetAsset.originalPath}.xmp`,

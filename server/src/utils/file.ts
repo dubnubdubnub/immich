@@ -1,4 +1,4 @@
-import { NotFoundException, StreamableFile } from '@nestjs/common';
+import { HttpException, HttpStatus, NotFoundException, StreamableFile } from '@nestjs/common';
 import { NextFunction, Response } from 'express';
 import { access, constants } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
@@ -6,6 +6,12 @@ import { promisify } from 'node:util';
 import { CacheControl } from 'src/enum.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
 import { ImmichReadStream } from 'src/repositories/storage.repository.js';
+import {
+  ImmichRedirectResponse,
+  ImmichStreamResponse,
+  runWithResponseSignal,
+  sendBackendResponse,
+} from 'src/s3/media-response.js';
 import { onRouteError } from 'src/utils/logger.js';
 
 export function getFileNameWithoutExtension(path: string): string {
@@ -34,6 +40,10 @@ export class ImmichFileResponse {
     Object.assign(this, response);
   }
 }
+
+// fork: a storage backend may answer with a redirect or a stream instead of a disk file (FORK.md)
+export type ImmichMediaResponse = ImmichFileResponse | ImmichRedirectResponse | ImmichStreamResponse;
+
 type SendFile = Parameters<Response['sendFile']>;
 type SendFileOptions = SendFile[1];
 
@@ -47,15 +57,23 @@ const cacheControlHeaders: Record<CacheControl, string | null> = {
 export const sendFile = async (
   res: Response,
   next: NextFunction,
-  handler: () => Promise<ImmichFileResponse> | ImmichFileResponse,
+  handler: () => Promise<ImmichMediaResponse> | ImmichMediaResponse,
   logger: LoggingRepository,
 ): Promise<void> => {
   // promisified version of 'res.sendFile' for cleaner async handling
   const _sendFile = (path: string, options: SendFileOptions) =>
     promisify<string, SendFileOptions>(res.sendFile).bind(res)(path, options);
 
+  let responseSignal: AbortSignal | undefined;
   try {
-    const file = await handler();
+    // fork: backends tie their reads to the response, and may redirect or stream (FORK.md)
+    const { result, signal } = runWithResponseSignal(res, handler);
+    responseSignal = signal;
+    const media = await result;
+    if (sendBackendResponse(res, media, cacheControlHeaders)) {
+      return;
+    }
+    const file = media as ImmichFileResponse;
 
     await access(file.path, constants.R_OK);
 
@@ -72,9 +90,16 @@ export const sendFile = async (
 
     return await _sendFile(file.path, { dotfiles: 'allow' });
   } catch (error: Error | any) {
+    // fork: a backend read aborted because the client left: nothing to answer, nothing to report
+    if (responseSignal?.aborted && error?.name === 'AbortError') {
+      return;
+    }
     const { canWrite } = onRouteError(undefined, res, error, logger);
     if (canWrite) {
-      next(new NotFoundException());
+      // fork: an unsatisfiable Range on an S3 proxy read stays a 416
+      const isRangeError =
+        error instanceof HttpException && error.getStatus() === HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE;
+      next(isRangeError ? error : new NotFoundException());
     }
   }
 };

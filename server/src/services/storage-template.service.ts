@@ -17,6 +17,7 @@ import {
   StorageFolder,
 } from 'src/enum.js';
 import type { ArgOf } from 'src/repositories/event.repository.js';
+import { getTemplateLibraryRoot, isTemplateDestinationTaken } from 'src/s3/storage-template-s3.js';
 import { BaseService } from 'src/services/base.service.js';
 import type { JobOf, StorageAsset } from 'src/types.js';
 import { getAssetFile } from 'src/utils/asset.util.js';
@@ -279,7 +280,8 @@ export class StorageTemplateService extends BaseService {
       let extension = getFilenameExtension(source).split('.').pop() as string;
       const sanitized = sanitize(path.basename(filenameWithoutExtension, `.${extension}`));
       extension = extension?.toLowerCase();
-      const rootPath = StorageCore.getLibraryFolder({ id: asset.ownerId, storageLabel });
+      // fork: an S3 original renders to a library/ key (FORK.md)
+      const rootPath = getTemplateLibraryRoot(source, { id: asset.ownerId, storageLabel });
 
       switch (extension) {
         case 'jpeg':
@@ -384,7 +386,8 @@ export class StorageTemplateService extends BaseService {
       let duplicateCount = 0;
 
       while (true) {
-        const isExists = await this.storageRepository.checkFileExists(destination);
+        // fork: a destination is taken when either backend holds it (FORK.md)
+        const isExists = await isTemplateDestinationTaken(destination, this.storageRepository, this.logger);
         if (!isExists) {
           break;
         }

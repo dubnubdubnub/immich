@@ -4,6 +4,7 @@ import { mapAsset } from 'src/dtos/asset-response.dto.js';
 import { JobCreateDto } from 'src/dtos/job.dto.js';
 import { AssetType, AssetVisibility, IntegrityReport, JobName, JobStatus, ManualJobName } from 'src/enum.js';
 import { ArgsOf } from 'src/repositories/event.repository.js';
+import { isSkippedOnS3 } from 'src/s3/s3-job-skip.js';
 import { BaseService } from 'src/services/base.service.js';
 import type { JobItem } from 'src/types.js';
 import { hexOrBufferToBase64 } from 'src/utils/bytes.js';
@@ -86,7 +87,10 @@ export class JobService extends BaseService {
   async onJobRun(...[queueName, job]: ArgsOf<'JobRun'>) {
     try {
       await this.eventRepository.emit('JobStart', queueName, job);
-      const response = await this.jobRepository.run(job);
+      // fork: integrity checks read the disk only and would flag every S3 file as missing (FORK.md)
+      const response = isSkippedOnS3(queueName, job, this.logger)
+        ? JobStatus.Skipped
+        : await this.jobRepository.run(job);
       await this.eventRepository.emit('JobSuccess', { job, response });
       if (response && typeof response === 'string' && [JobStatus.Success, JobStatus.Skipped].includes(response)) {
         await this.onDone(job);

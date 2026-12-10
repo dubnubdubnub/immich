@@ -1,6 +1,7 @@
 import { Mocked, vitest } from 'vitest';
 import { DatabaseExtension, ImmichEnvironment, ImmichWorker, LogFormat } from 'src/enum.js';
 import { ConfigRepository, EnvData } from 'src/repositories/config.repository.js';
+import { getS3StorageEnv } from 'src/s3/s3.config.js';
 import type { RepositoryInterface } from 'src/types.js';
 
 export const envData: EnvData = {
@@ -86,6 +87,8 @@ export const envData: EnvData = {
 
   storage: {
     ignoreMountCheckErrors: false,
+    // fork: S3 storage (FORK.md)
+    ...getS3StorageEnv({}),
   },
 
   telemetry: {
@@ -106,7 +109,13 @@ export const envData: EnvData = {
   noColor: false,
 };
 
-export const mockEnvData = (config: Partial<EnvData>) => ({ ...envData, ...config });
+// fork: `storage` overrides merge into the defaults, so specs need not repeat the S3 settings (FORK.md)
+type MockEnvOverrides = Omit<Partial<EnvData>, 'storage'> & { storage?: Partial<EnvData['storage']> };
+export const mockEnvData = (config: MockEnvOverrides): EnvData => ({
+  ...envData,
+  ...config,
+  storage: { ...envData.storage, ...config.storage },
+});
 export const newConfigRepositoryMock = (): Mocked<RepositoryInterface<ConfigRepository>> => {
   return {
     getEnv: vitest.fn().mockReturnValue(mockEnvData({})),

@@ -1,4 +1,4 @@
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { StorageAsset } from 'src/database.js';
 import {
   AssetFileType,
@@ -18,6 +18,8 @@ import { MoveRepository } from 'src/repositories/move.repository.js';
 import { PersonRepository } from 'src/repositories/person.repository.js';
 import { StorageRepository } from 'src/repositories/storage.repository.js';
 import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
+import { moveS3File } from 'src/s3/s3-file-move.js';
+import { isInStorageFolder } from 'src/s3/s3-key.js';
 import type { VideoInterfaces } from 'src/types.js';
 import { getAssetFile } from 'src/utils/asset.util.js';
 import { getConfig } from 'src/utils/config.js';
@@ -146,10 +148,15 @@ export class StorageCore {
   }
 
   static isAndroidMotionPath(originalPath: string) {
-    return originalPath.startsWith(StorageCore.getBaseFolder(StorageFolder.EncodedVideo));
+    // fork: an S3 key under encoded-video/ counts too (FORK.md)
+    return isInStorageFolder(originalPath, StorageFolder.EncodedVideo, StorageCore.getMediaLocation());
   }
 
   static isImmichPath(path: string) {
+    // fork: an S3 key is not a disk path in the media location (FORK.md)
+    if (!isAbsolute(path)) {
+      return false;
+    }
     const resolvedPath = resolve(path);
     const resolvedAppMediaLocation = StorageCore.getMediaLocation();
     const normalizedPath = resolvedPath.endsWith('/') ? resolvedPath : resolvedPath + '/';
@@ -199,6 +206,20 @@ export class StorageCore {
     const { entityId, ownerId, pathType, oldPath, newPath, assetInfo } = request;
     if (!oldPath || oldPath === newPath) {
       return;
+    }
+
+    // fork: fs.rename only moves disk files; an S3 key moves inside S3 (FORK.md)
+    if (!isAbsolute(oldPath) || !isAbsolute(newPath)) {
+      return moveS3File(request, {
+        mediaLocation: StorageCore.getMediaLocation(),
+        moveRepository: this.moveRepository,
+        cryptoRepository: this.cryptoRepository,
+        configRepository: this.configRepository,
+        systemMetadataRepository: this.systemMetadataRepository,
+        logger: this.logger,
+        moveDiskFile: (diskRequest): Promise<void> => this.moveFile(diskRequest),
+        savePath: (path) => this.savePath(pathType, entityId, path, ownerId),
+      });
     }
 
     this.ensureFolders(newPath);
