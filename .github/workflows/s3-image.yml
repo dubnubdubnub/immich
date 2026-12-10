@@ -1,0 +1,191 @@
+# Fork-only (dubnubdubnub/immich s3): tests the S3 port and builds ghcr.io/dubnubdubnub/immich-server-s3.
+# Mirrors dubnubdubnub/navidrome's build.yml (navidrome-s3): docker/login-action + build-push-action with the
+# ephemeral GITHUB_TOKEN, deployable tags only from the release trigger, `test-<sha>` images otherwise.
+#
+#   tag v<upstream>-s3.<n> (e.g. v3.4.2-s3.1)  -> test, then push :v3.4.2-s3.1 and :<commit sha> (amd64 + arm64)
+#   workflow_dispatch                          -> test, then push :test-<commit sha>
+#   pull request into s3                       -> test only
+#
+# Upstream's workflows trigger on main/release/* pushes, pull requests and published releases only. Never publish a
+# GitHub Release on this fork: upstream's docker.yml would push ghcr.io/dubnubdubnub/immich-server.
+name: s3-image
+
+on:
+  push:
+    tags: ['v*-s3.*']
+  pull_request:
+    branches: [s3]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: s3-image-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/dubnubdubnub/immich-server-s3
+  GARAGE_VERSION: v2.6.0
+  # sha256 of https://garagehq.deuxfleurs.fr/_releases/v2.6.0/x86_64-unknown-linux-musl/garage (no published sums)
+  GARAGE_SHA256: c270bd65431ca32f0b0d5df23bab71e3b64a08517fdf9037968f146ed17c51c7
+
+jobs:
+  test:
+    name: Test server (unit + Garage integration)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: server/.nvmrc
+          cache: pnpm
+
+      - name: Install Garage
+        run: |
+          curl -fsSL -o /usr/local/bin/garage \
+            "https://garagehq.deuxfleurs.fr/_releases/${GARAGE_VERSION}/x86_64-unknown-linux-musl/garage"
+          echo "${GARAGE_SHA256}  /usr/local/bin/garage" | sha256sum -c -
+          chmod +x /usr/local/bin/garage
+
+      - name: Install dependencies
+        run: |
+          pnpm --filter immich... install --frozen-lockfile
+          pnpm --filter @immich/sdk build
+          pnpm --filter @immich/plugin-sdk build
+
+      - name: Start Garage
+        run: server/test/s3/garage.sh start | sed 's/^export //' >> "$GITHUB_ENV"
+
+      - name: Format, lint, typecheck
+        working-directory: server
+        run: |
+          pnpm run format
+          pnpm run lint
+          pnpm run check
+
+      - name: Unit tests (the s3 integration specs run against Garage)
+        working-directory: server
+        run: pnpm run test --run
+
+  build:
+    name: Build ${{ matrix.platform }}
+    needs: test
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write # push to GHCR with the ephemeral GITHUB_TOKEN
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: server/Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            BUILD_ID=${{ github.run_id }}
+            BUILD_IMAGE=${{ github.ref_type == 'tag' && github.ref_name || format('test-{0}', github.sha) }}
+            BUILD_SOURCE_REF=${{ github.ref_name }}
+            BUILD_SOURCE_COMMIT=${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=AGPL-3.0
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=immich-server-s3-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=immich-server-s3-${{ matrix.arch }}
+
+      - name: Export digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "${RUNNER_TEMP}/digests"
+          touch "${RUNNER_TEMP}/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Push multi-arch manifest
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute tags
+        id: tags
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          if [ "$REF_TYPE" = "tag" ]; then
+            echo "args=-t ${IMAGE}:${REF_NAME} -t ${IMAGE}:${SHA}" >> "$GITHUB_OUTPUT"
+            echo "primary=${IMAGE}:${REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "args=-t ${IMAGE}:test-${SHA}" >> "$GITHUB_OUTPUT"
+            echo "primary=${IMAGE}:test-${SHA}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create manifest list
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          TAG_ARGS: ${{ steps.tags.outputs.args }}
+        run: |
+          # shellcheck disable=SC2086
+          docker buildx imagetools create $TAG_ARGS $(printf "${IMAGE}@sha256:%s " *)
+
+      - name: Report image
+        env:
+          PRIMARY: ${{ steps.tags.outputs.primary }}
+        run: |
+          docker buildx imagetools inspect "$PRIMARY"
+          echo "::notice::Pushed ${PRIMARY} (linux/amd64, linux/arm64)"
