@@ -24,6 +24,7 @@ import {
   SystemMetadataKey,
 } from 'src/enum.js';
 import type { ArgOf } from 'src/repositories/event.repository.js';
+import { assertIntegrityActionsAllowed } from 'src/s3/s3-job-skip.js';
 import { BaseService } from 'src/services/base.service.js';
 import type {
   IIntegrityDeleteReportTypeJob,
@@ -173,6 +174,7 @@ export class IntegrityService extends BaseService {
   }
 
   async deleteIntegrityReport(userId: string, id: string): Promise<void> {
+    assertIntegrityActionsAllowed(); // fork: report actions could trash S3 assets (FORK.md)
     const { path, assetId, fileAssetId } = await this.integrityRepository.getById(id);
 
     if (assetId) {
