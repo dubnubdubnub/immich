@@ -1,0 +1,91 @@
+# dubnubdubnub/immich `s3` fork: which files the fork owns and which upstream files it extends.
+# `fork/check-surface.sh` fails when the branch touches a file that is not listed here, so this list and FORK.md
+# stay true. Every hunk in an upstream file is marked with a `fork:` comment.
+version: 1
+
+upstream:
+  remote: https://github.com/immich-app/immich
+  base_tag: v3.4.2
+  base_commit: b6b4b80df113656bfa4872cab31c7319e89438a9
+
+ported_from:
+  repo: https://github.com/open-noodle/gallery
+  license: AGPL-3.0
+  commit: fe9175dd715b8a6d3ba4118478f5faf2f90a4405
+
+# Fork-only files: new, never conflict on rebase.
+owned:
+  - FORK.md
+  - fork/**
+  - .github/workflows/s3-image.yml
+  - server/src/s3/**
+  - server/test/s3/**
+
+# Upstream files carrying fork hunks. Re-check each one on every rebase.
+extended:
+  build:
+    - path: server/package.json
+      why: '@aws-sdk/client-s3, @aws-sdk/lib-storage, @aws-sdk/s3-request-presigner'
+    - path: pnpm-lock.yaml
+      why: regenerated for the three SDK packages (never hand-merge; re-run pnpm install)
+  wiring:
+    - path: server/src/dtos/env.dto.ts
+      why: spreads S3EnvSchemaExtension (IMMICH_STORAGE_BACKEND, IMMICH_S3_*)
+    - path: server/src/repositories/config.repository.ts
+      why: EnvData.storage gains S3StorageEnv; getEnv spreads getS3StorageEnv
+    - path: server/test/repositories/config.repository.mock.ts
+      why: S3 env defaults; storage overrides merge instead of replace
+    - path: server/src/services/base.service.ts
+      why: lazy `backendMedia` (BackendMediaServer) on every service
+    - path: server/src/services/storage.service.ts
+      why: initStorageBackends on bootstrap; FileDelete deletes S3 keys
+    - path: server/src/commands/index.ts
+      why: registers `immich-admin migrate-storage`
+  serving:
+    - path: server/src/utils/file.ts
+      why: sendFile writes redirect/stream responses, ties backend reads to the response, keeps 416
+    - path: server/src/controllers/asset-media.controller.ts
+      why: forwards Range to downloadOriginal/playbackVideo; thumbnail accepts stream/redirect responses
+    - path: server/src/services/asset-media.service.ts
+      why: original/thumbnail/playback served through the backend; new uploads moved to S3
+    - path: server/src/services/asset-file.service.ts
+      why: asset file download served through the backend
+    - path: server/src/services/person.service.ts
+      why: person thumbnail served through the backend; S3 thumbnail delete
+    - path: server/src/services/user.service.ts
+      why: profile image persist/serve; S3 prefixes removed on user delete
+    - path: server/src/services/auth.service.ts
+      why: OAuth profile picture persisted to S3 when profiles live there
+    - path: server/src/services/download.service.ts
+      why: zip archive reads S3 originals lazily
+    - path: server/src/repositories/storage.repository.ts
+      why: zip entries appended one at a time (createSerialZipAppender), accepts streams
+  processing:
+    - path: server/src/services/media.service.ts
+      why: originals staged locally for sharp/ffmpeg; thumbs/person thumbs/encoded video persisted per folder
+    - path: server/src/services/metadata.service.ts
+      why: exiftool on staged original+sidecar; sidecar check/write and motion video through the backend
+    - path: server/src/services/transcoding.service.ts
+      why: HLS session stages an S3 original once per session
+    - path: server/src/services/notification.service.ts
+      why: email attachments staged locally
+    - path: server/src/services/asset.service.ts
+      why: sidecar copy between backends
+    - path: server/src/repositories/machine-learning.repository.ts
+      why: ML image payload read from S3 when the preview is a key
+  storage-layout:
+    - path: server/src/cores/storage.core.ts
+      why: moveFile delegates key moves to moveS3File; isImmichPath/isAndroidMotionPath understand keys
+    - path: server/src/services/storage-template.service.ts
+      why: template root/destination check in the original's backend
+    - path: server/src/services/job.service.ts
+      why: integrity-check jobs skipped while S3 is configured
+
+# Not ported from Gallery (see FORK.md "Not ported").
+not_ported:
+  - database backups to S3 (backup-store.ts, database-backup.service.ts)
+  - Gallery storage migration job queue, admin API/UI and storage_migration_log table (replaced by migrate-storage)
+  - StorageTemplateS3State upgrade gate (isManualOnlyTemplateMove)
+  - s3Storage server feature flag (would change the OpenAPI spec)
+  - S3 storage usage accounting
+  - Gallery-only features that touch storage (video trim, data saver video, spatial scenes, video faces)
