@@ -21,20 +21,26 @@ calls in upstream code paths, which keeps those paths (and the specs that mock t
 unchanged for disk files.
 */
 export class DiskStorageBackend implements StorageBackend {
-  /** @param mediaLocation where relative keys resolve; null passes every path through as given (upstream's disk I/O) */
+  /**
+  @param mediaLocation where relative keys resolve; null for a backend that only takes absolute paths (upstream's disk
+         I/O, see BackendMediaServer.backendFor), which rejects a relative key
+  */
   constructor(
     private mediaLocation: string | null,
     private storageRepository: StorageRepository,
   ) {}
 
   private resolvePath(key: string): string {
-    if (isDiskPath(key) || this.mediaLocation === null) {
+    if (isDiskPath(key)) {
       return key;
     }
-    // an absolute-only backend (see BackendMediaServer.backendFor): a relative key would resolve against
-    // the cwd, and deletePrefix would then remove whatever it found there
+    // A relative path here is an S3 key read while no bucket is configured (IMMICH_S3_BUCKET removed with keys still
+    // in the database), or a bug. Passed through, it would resolve against the working directory, and deletePrefix
+    // would then remove whatever it found there: fail loudly instead.
     if (!this.mediaLocation) {
-      throw new Error(`Disk backend without a media location cannot resolve relative key ${key}`);
+      throw new Error(
+        `Disk backend cannot resolve relative key ${key}: it is an S3 key, and no S3 bucket is configured (IMMICH_S3_BUCKET)`,
+      );
     }
     return join(this.mediaLocation, key);
   }
@@ -79,11 +85,12 @@ export class DiskStorageBackend implements StorageBackend {
     };
   }
 
-  readAll(key: string): Promise<Buffer> {
+  // async throughout, so an unresolvable key rejects instead of throwing synchronously
+  async readAll(key: string): Promise<Buffer> {
     return this.storageRepository.readFile(this.resolvePath(key));
   }
 
-  exists(key: string, options?: { readable?: boolean }): Promise<boolean> {
+  async exists(key: string, options?: { readable?: boolean }): Promise<boolean> {
     return this.storageRepository.checkFileExists(
       this.resolvePath(key),
       options?.readable ? constants.R_OK : constants.F_OK,
@@ -111,7 +118,7 @@ export class DiskStorageBackend implements StorageBackend {
     return { size };
   }
 
-  delete(key: string): Promise<void> {
+  async delete(key: string): Promise<void> {
     return this.storageRepository.unlink(this.resolvePath(key));
   }
 
@@ -163,7 +170,7 @@ export class DiskStorageBackend implements StorageBackend {
   copy-then-delete that is neither atomic nor cheap for a multi-gigabyte object, and the one
   caller (the database backup's `.tmp` promote) only ever moves a file on the staging disk.
   */
-  rename(fromKey: string, toKey: string): Promise<void> {
+  async rename(fromKey: string, toKey: string): Promise<void> {
     return this.storageRepository.rename(this.resolvePath(fromKey), this.resolvePath(toKey));
   }
 
@@ -172,18 +179,11 @@ export class DiskStorageBackend implements StorageBackend {
   }
 
   getServeStrategy(key: string, _options: ServeOptions): Promise<ServeStrategy> {
-    return Promise.resolve({ type: 'file', path: this.resolvePath(key) });
+    return Promise.try(() => ({ type: 'file', path: this.resolvePath(key) }));
   }
 
   downloadToTemp(key: string): Promise<{ tempPath: string; cleanup: () => Promise<void> }> {
-    return Promise.resolve({
-      tempPath: this.resolvePath(key),
-      cleanup: () => Promise.resolve(),
-    });
-  }
-
-  getReadableUrl(key: string): Promise<string> {
-    return Promise.resolve(this.resolvePath(key));
+    return Promise.try(() => ({ tempPath: this.resolvePath(key), cleanup: () => Promise.resolve() }));
   }
 
   private async getFolderSize(folder: string, shouldCount?: (filename: string) => boolean): Promise<number> {

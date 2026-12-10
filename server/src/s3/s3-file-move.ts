@@ -32,8 +32,8 @@ inside S3; a disk file whose new path is a key moves on disk through upstream's 
 while S3 is configured, so without S3 the move is refused.
 
 Follows upstream's moveFile step for step, `move_history` row included, so an interrupted move is finished by the
-next attempt. S3 has no rename, so the move is a server-side copy, the size check upstream's disk move makes, and a
-delete. The database is pointed at the new key before the old key is deleted: a crash in between leaves an extra
+next attempt. S3 has no rename, so the move is a server-side copy, the verification upstream's cross-device move makes
+(size, and checksum when hash verification is enabled), and a delete. The database is pointed at the new key before the old key is deleted: a crash in between leaves an extra
 object, never an asset whose key is missing.
 */
 export const moveS3File = async (request: MoveRequest, deps: S3MoveDependencies): Promise<void> => {
@@ -106,9 +106,16 @@ export const moveS3File = async (request: MoveRequest, deps: S3MoveDependencies)
       return;
     }
 
-    // 3. Check the copy's size against the asset's, or the old object's (still there after a copy)
-    const { size: expectedSize } = assetInfo ? { size: assetInfo.sizeInBytes } : await s3.stat(move.oldPath);
-    if (!(await hasExpectedSize(s3, newPath, expectedSize, logger))) {
+    // 3. Verify the copy as upstream's cross-device move does: an original's size, then its checksum when
+    // storageTemplate.hashVerificationEnabled; a file without asset info against the old object's size (still there)
+    let isVerified: boolean;
+    if (assetInfo) {
+      isVerified = await verifyMovedFile(s3, newPath, assetInfo, deps);
+    } else {
+      const { size: oldSize } = await s3.stat(move.oldPath);
+      isVerified = await hasExpectedSize(s3, newPath, oldSize, logger);
+    }
+    if (!isVerified) {
       // an original's destination was picked as free under the template lock, so the copy there is this one. A
       // derivative's or sidecar's may have just been written by another job (a regenerated thumbnail): it stays,
       // and the row makes the next attempt redo the copy.
@@ -232,9 +239,9 @@ const hasExpectedSize = async (
 };
 
 /**
-Upstream's check of a file an interrupted move left at its new location: the size, then the checksum when
-storageTemplate.hashVerificationEnabled. The old file is gone by then, so without asset info (a derivative file)
-there is nothing to compare against and the file is taken as it is.
+Upstream's verifyNewPathContentsMatchesExpected for an original's copy, or for a file an interrupted move left at its
+new location: the size, then the checksum when storageTemplate.hashVerificationEnabled. Without asset info (a
+derivative file) there is no checksum to compare against, and a file found at its new location is taken as it is.
 */
 const verifyMovedFile = async (
   s3: StorageBackend,

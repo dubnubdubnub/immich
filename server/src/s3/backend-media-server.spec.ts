@@ -1,13 +1,21 @@
 // Ported from open-noodle/gallery (AGPL-3.0), server/src/gallery/utils/backend-media-server.spec.ts @ fe9175dd7,
 // extended for per-folder write backends (IMMICH_S3_FOLDERS).
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { CLS_REQ, ClsServiceManager } from 'nestjs-cls';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { buffer } from 'node:stream/consumers';
 import { AssetFileType, CacheControl, JobName, StorageFolder } from 'src/enum.js';
 import { BackendMediaServer } from 'src/s3/backend-media-server.js';
-import { ImmichRedirectResponse, ImmichStreamResponse } from 'src/s3/media-response.js';
+import {
+  ImmichRangeNotSatisfiableResponse,
+  ImmichRedirectResponse,
+  ImmichStreamResponse,
+} from 'src/s3/media-response.js';
 import { S3StorageBackend } from 'src/s3/s3-storage.backend.js';
+import { RangeNotSatisfiableError } from 'src/s3/storage-backend.interface.js';
 import { storageBackends } from 'src/s3/storage-backends.js';
 import { BaseService } from 'src/services/base.service.js';
 import { ImmichFileResponse } from 'src/utils/file.js';
@@ -15,6 +23,7 @@ import { ServiceMocks, makeStream, newTestService } from 'test/utils.js';
 
 const makeS3 = () => ({
   put: vi.fn().mockResolvedValue(void 0),
+  stat: vi.fn(),
   get: vi.fn(),
   exists: vi.fn().mockResolvedValue(false),
   delete: vi.fn().mockResolvedValue(void 0),
@@ -117,6 +126,125 @@ describe(BackendMediaServer.name, () => {
       expect(mocks.asset.update).not.toHaveBeenCalled();
       expect(file.originalPath).toBe('/data/upload/user-id/ab/cd/asset-id.jpg');
     });
+
+    describe('with uploads in S3', () => {
+      let folder: string;
+      let local: string;
+      let sidecar: string;
+      let stored: Map<string, Buffer>;
+      const content = Buffer.from('jpeg bytes');
+      const checksum = createHash('sha1').update(content).digest();
+
+      const uploadFile = (overrides: Record<string, unknown> = {}) =>
+        ({ originalPath: local, checksum, size: content.length, ...overrides }) as any;
+
+      beforeEach(() => {
+        useS3(StorageFolder.Upload, StorageFolder.Library);
+        folder = mkdtempSync(join(tmpdir(), 'immich-upload-'));
+        local = join(folder, 'upload.jpg');
+        sidecar = join(folder, 'upload.xmp');
+        writeFileSync(local, content);
+        writeFileSync(sidecar, '<xmp/>');
+        stored = new Map();
+        s3.put.mockImplementation(async (key: string, source: Readable) => {
+          stored.set(key, await buffer(source));
+        });
+        s3.stat.mockImplementation((key: string) => Promise.resolve({ size: stored.get(key)?.length ?? 0 }));
+        mocks.storage.unlink.mockImplementation((path: string) => {
+          rmSync(path);
+          return Promise.resolve();
+        });
+      });
+
+      afterEach(() => {
+        rmSync(folder, { recursive: true, force: true });
+      });
+
+      it('points the row at the key only after a verified upload, and deletes the local file last', async () => {
+        const file = uploadFile();
+        const sidecarFile = { originalPath: sidecar } as any;
+
+        await sut.moveUploadToBackend(asset, file, sidecarFile);
+
+        expect(stored.get('upload/user-id/as/se/asset-id.jpg')).toEqual(content);
+        expect(mocks.asset.update).toHaveBeenCalledWith({
+          id: 'asset-id',
+          originalPath: 'upload/user-id/as/se/asset-id.jpg',
+        });
+        expect(mocks.asset.upsertFile).toHaveBeenCalledWith({
+          assetId: 'asset-id',
+          path: 'upload/user-id/as/se/asset-id.xmp',
+          type: AssetFileType.Sidecar,
+        });
+        expect(s3.put).toHaveBeenCalledWith('upload/user-id/as/se/asset-id.xmp', expect.anything(), {
+          contentType: 'application/xml',
+        });
+        // upload -> verify -> repoint -> delete local, in that order
+        const [putOrder] = s3.put.mock.invocationCallOrder;
+        const [statOrder] = s3.stat.mock.invocationCallOrder;
+        const [updateOrder] = mocks.asset.update.mock.invocationCallOrder;
+        const [unlinkOrder] = mocks.storage.unlink.mock.invocationCallOrder;
+        expect(putOrder).toBeLessThan(statOrder);
+        expect(statOrder).toBeLessThan(updateOrder);
+        expect(updateOrder).toBeLessThan(unlinkOrder);
+        expect(mocks.storage.unlink).toHaveBeenCalledWith(local);
+        expect(existsSync(local)).toBe(false);
+        expect(mocks.job.queue).not.toHaveBeenCalled();
+        expect(file.originalPath).toBe('upload/user-id/as/se/asset-id.jpg');
+        expect(sidecarFile.originalPath).toBe('upload/user-id/as/se/asset-id.xmp');
+      });
+
+      it('keeps the asset on its local file when the upload fails, and removes the partial object', async () => {
+        s3.put.mockRejectedValue(new Error('connection reset'));
+        const file = uploadFile();
+        const sidecarFile = { originalPath: sidecar } as any;
+
+        await expect(sut.moveUploadToBackend(asset, file, sidecarFile)).resolves.toBeUndefined();
+
+        expect(s3.delete).toHaveBeenCalledWith('upload/user-id/as/se/asset-id.jpg');
+        expect(mocks.asset.update).not.toHaveBeenCalled();
+        expect(mocks.asset.upsertFile).not.toHaveBeenCalled();
+        expect(mocks.storage.unlink).not.toHaveBeenCalled();
+        expect(existsSync(local)).toBe(true);
+        expect(existsSync(sidecar)).toBe(true);
+        expect(file.originalPath).toBe(local);
+        expect(sidecarFile.originalPath).toBe(sidecar);
+      });
+
+      it('keeps the asset on its local file when what was sent does not match the upload checksum', async () => {
+        const file = uploadFile({ checksum: createHash('sha1').update('something else').digest() });
+
+        await sut.moveUploadToBackend(asset, file);
+
+        expect(s3.delete).toHaveBeenCalledWith('upload/user-id/as/se/asset-id.jpg');
+        expect(mocks.asset.update).not.toHaveBeenCalled();
+        expect(existsSync(local)).toBe(true);
+        expect(file.originalPath).toBe(local);
+      });
+
+      it('keeps the asset on its local file when the stored object is short', async () => {
+        s3.stat.mockResolvedValue({ size: 3 });
+        const file = uploadFile();
+
+        await sut.moveUploadToBackend(asset, file);
+
+        expect(s3.delete).toHaveBeenCalledWith('upload/user-id/as/se/asset-id.jpg');
+        expect(mocks.asset.update).not.toHaveBeenCalled();
+        expect(existsSync(local)).toBe(true);
+      });
+
+      it('keeps both copies when the row cannot be repointed', async () => {
+        mocks.asset.update.mockRejectedValue(new Error('database down'));
+        const file = uploadFile();
+
+        await sut.moveUploadToBackend(asset, file);
+
+        expect(stored.has('upload/user-id/as/se/asset-id.jpg')).toBe(true);
+        expect(s3.delete).not.toHaveBeenCalled();
+        expect(existsSync(local)).toBe(true);
+        expect(file.originalPath).toBe(local);
+      });
+    });
   });
 
   describe('writeFileIfMissing', () => {
@@ -195,6 +323,58 @@ describe(BackendMediaServer.name, () => {
       );
       expect(response).toBeInstanceOf(ImmichStreamResponse);
       expect(response).toMatchObject({ length: 2, contentRange: 'bytes 0-1/10', acceptsRanges: true });
+    });
+
+    it('answers an unsatisfiable range with a 416 response that names the object size', async () => {
+      useS3();
+      s3.getServeStrategy.mockRejectedValue(new RangeNotSatisfiableError('upload/x.mp4', 1234));
+
+      const response = await sut.serveFromBackend(
+        'upload/x.mp4',
+        'video/mp4',
+        CacheControl.PrivateWithCache,
+        undefined,
+        'inline',
+        {
+          range: 'bytes=9999-',
+          acceptsRanges: true,
+        },
+      );
+
+      expect(response).toEqual(new ImmichRangeNotSatisfiableResponse({ size: 1234 }));
+    });
+
+    it('asks the backend for headers only on a HEAD request, and relays ETag and Last-Modified', async () => {
+      useS3();
+      const lastModified = new Date('2026-01-01T00:00:00Z');
+      s3.getServeStrategy.mockResolvedValue({
+        type: 'stream',
+        stream: Readable.from([]),
+        length: 9,
+        etag: '"e"',
+        lastModified,
+      });
+
+      const cls = ClsServiceManager.getClsService();
+      const response = await cls.run(() => {
+        cls.set(CLS_REQ, { method: 'HEAD', headers: {} });
+        return sut.serveFromBackend('upload/x.mp4', 'video/mp4', CacheControl.PrivateWithCache);
+      });
+
+      expect(s3.getServeStrategy).toHaveBeenCalledWith('upload/x.mp4', expect.objectContaining({ head: true }));
+      expect(response).toMatchObject({ length: 9, etag: '"e"', lastModified });
+    });
+
+    it('refuses a relative path while no bucket is configured instead of serving it from the cwd', async () => {
+      await expect(sut.serveFromBackend('upload/x.jpg', 'image/jpeg', CacheControl.PrivateWithCache)).rejects.toThrow(
+        'no S3 bucket is configured',
+      );
+      await expect(sut.deleteFile('upload/x.jpg')).rejects.toThrow('no S3 bucket is configured');
+      await expect(sut.copyFile('upload/x.jpg', '/data/x.jpg')).rejects.toThrow('no S3 bucket is configured');
+      await expect(sut.exists('upload/x.jpg')).rejects.toThrow('cannot resolve relative key');
+      expect(mocks.storage.unlink).not.toHaveBeenCalled();
+      expect(mocks.storage.copyFile).not.toHaveBeenCalled();
+      expect(mocks.storage.checkFileExists).not.toHaveBeenCalled();
     });
 
     it('redirects an S3 key in redirect mode', async () => {

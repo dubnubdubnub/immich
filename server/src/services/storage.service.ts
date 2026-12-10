@@ -13,7 +13,6 @@ import {
   SystemMetadataKey,
 } from 'src/enum.js';
 import { initStorageBackends } from 'src/s3/init.js';
-import { isS3Key, storageBackends } from 'src/s3/storage-backends.js';
 import { BaseService } from 'src/services/base.service.js';
 import type { JobOf, SystemFlags } from 'src/types.js';
 import { ImmichStartupError } from 'src/utils/misc.js';
@@ -132,7 +131,7 @@ export class StorageService extends BaseService {
 
       try {
         // fork: an S3 key is deleted from the bucket (FORK.md)
-        await (isS3Key(file) ? storageBackends.backendFor(file).delete(file) : this.storageRepository.unlink(file));
+        await this.backendMedia.deleteFile(file);
       } catch (error: any) {
         this.logger.warn('Unable to remove file from disk', error);
       }

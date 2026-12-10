@@ -1,8 +1,13 @@
 // Fork-only (dubnubdubnub/immich s3): upstream services with S3 originals, under the per-folder split
 // (IMMICH_S3_FOLDERS=upload,library) and all-on-S3. Upstream's own specs cover the disk paths unchanged.
-import { Stats } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { Stats, existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Readable } from 'node:stream';
+import { buffer } from 'node:stream/consumers';
 import { OutputInfo } from 'sharp';
+import { AssetMediaStatus } from 'src/dtos/asset-media-response.dto.js';
 import { AssetFileType, CacheControl, JobName, StorageFolder } from 'src/enum.js';
 import { ImmichStreamResponse } from 'src/s3/media-response.js';
 import { S3StorageBackend } from 'src/s3/s3-storage.backend.js';
@@ -11,6 +16,7 @@ import { AssetMediaService } from 'src/services/asset-media.service.js';
 import { MediaService } from 'src/services/media.service.js';
 import { MetadataService } from 'src/services/metadata.service.js';
 import { StorageService } from 'src/services/storage.service.js';
+import { ASSET_CHECKSUM_CONSTRAINT } from 'src/utils/database.js';
 import { AssetFactory } from 'test/factories/asset.factory.js';
 import { authStub } from 'test/fixtures/auth.stub.js';
 import { getForGenerateThumbnail, getForMetadataExtraction } from 'test/mappers.js';
@@ -21,6 +27,7 @@ const makeS3 = () => {
   return {
     cleanup,
     put: vi.fn().mockResolvedValue(void 0),
+    stat: vi.fn(),
     delete: vi.fn().mockResolvedValue(void 0),
     exists: vi.fn().mockResolvedValue(false),
     downloadToTemp: vi.fn((key: string) =>
@@ -174,37 +181,101 @@ describe('services with S3 originals', () => {
     });
   });
 
-  it('queues the deletion of a just-uploaded local file once it is in S3', async () => {
-    useS3(StorageFolder.Upload, StorageFolder.Library);
-    const { sut, mocks } = newTestService(AssetMediaService);
-    const backendMedia = (sut as any).backendMedia;
-    const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
-    const { join } = await import('node:path');
-    const { tmpdir } = await import('node:os');
-    const folder = mkdtempSync(join(tmpdir(), 'immich-upload-'));
-    const local = join(folder, 'upload.jpg');
-    writeFileSync(local, 'jpeg');
-    s3.put.mockImplementation(async (_key: string, source: Readable) => {
-      for await (const _chunk of source) {
-        // drain
-      }
+  describe('uploads with S3 originals', () => {
+    let folder: string;
+    let local: string;
+    const content = Buffer.from('uploaded jpeg');
+    const file = () => ({
+      uuid: 'random-uuid',
+      originalPath: local,
+      mimeType: 'image/jpeg',
+      checksum: createHash('sha1').update(content).digest(),
+      originalName: 'IMG_0001.jpg',
+      size: content.length,
+    });
+    const dto = { fileCreatedAt: new Date('2024-01-01'), fileModifiedAt: new Date('2024-01-01'), isFavorite: false };
+
+    const setup = () => {
+      useS3(StorageFolder.Upload, StorageFolder.Library);
+      const { sut, mocks } = newTestService(AssetMediaService);
+      const asset = AssetFactory.from({
+        id: 'abcd-asset',
+        ownerId: authStub.user1.user.id,
+        originalPath: local,
+      }).build();
+      mocks.asset.create.mockResolvedValue(asset);
+      mocks.storage.unlink.mockImplementation((path: string) => {
+        rmSync(path);
+        return Promise.resolve();
+      });
+      return { sut, mocks, asset };
+    };
+
+    beforeEach(() => {
+      folder = mkdtempSync(join(tmpdir(), 'immich-upload-'));
+      local = join(folder, 'upload.jpg');
+      writeFileSync(local, content);
+      s3.stat.mockResolvedValue({ size: content.length });
     });
 
-    try {
-      const file = { originalPath: local } as any;
-      await backendMedia.moveUploadToBackend({ id: 'abcd-asset', ownerId: 'user' }, file);
-
-      expect(s3.put).toHaveBeenCalledWith('upload/user/ab/cd/abcd-asset.jpg', expect.anything(), {
-        contentType: 'image/jpeg',
-      });
-      expect(mocks.asset.update).toHaveBeenCalledWith({
-        id: 'abcd-asset',
-        originalPath: 'upload/user/ab/cd/abcd-asset.jpg',
-      });
-      expect(mocks.job.queue).toHaveBeenCalledWith({ name: JobName.FileDelete, data: { files: [local] } });
-      expect(file.originalPath).toBe('upload/user/ab/cd/abcd-asset.jpg');
-    } finally {
+    afterEach(() => {
       rmSync(folder, { recursive: true, force: true });
-    }
+    });
+
+    it('stores a new upload in S3 and deletes the local file only after the row points at the key', async () => {
+      const { sut, mocks, asset } = setup();
+      s3.put.mockImplementation(async (_key: string, source: Readable) => {
+        await buffer(source);
+      });
+
+      await expect(sut.uploadAsset(authStub.user1, dto, file())).resolves.toEqual({
+        id: asset.id,
+        status: AssetMediaStatus.CREATED,
+      });
+
+      const key = `upload/${asset.ownerId}/ab/cd/abcd-asset.jpg`;
+      expect(s3.put).toHaveBeenCalledWith(key, expect.anything(), { contentType: 'image/jpeg' });
+      expect(mocks.asset.update).toHaveBeenCalledWith({ id: asset.id, originalPath: key });
+      expect(mocks.asset.update.mock.invocationCallOrder[0]).toBeLessThan(
+        mocks.storage.unlink.mock.invocationCallOrder[0],
+      );
+      expect(existsSync(local)).toBe(false);
+      expect(mocks.asset.remove).not.toHaveBeenCalled();
+    });
+
+    it('keeps a failed S3 upload on disk, so a retry answered DUPLICATE names an asset that exists', async () => {
+      const { sut, mocks, asset } = setup();
+      // the first request's S3 upload fails ...
+      s3.put.mockRejectedValue(new Error('S3 unavailable'));
+
+      const first = await sut.uploadAsset(authStub.user1, dto, file());
+
+      // ... which does not fail the upload, nor remove the row: the asset stays on its (complete) local file
+      expect(first).toEqual({ id: asset.id, status: AssetMediaStatus.CREATED });
+      expect(mocks.asset.remove).not.toHaveBeenCalled();
+      expect(mocks.asset.update).not.toHaveBeenCalled();
+      expect(mocks.storage.unlink).not.toHaveBeenCalled();
+      expect(mocks.job.queue).not.toHaveBeenCalledWith(expect.objectContaining({ name: JobName.FileDelete }));
+      expect(existsSync(local)).toBe(true);
+
+      // the client retries (or retried while the first upload was in flight): the checksum is taken
+      const retryPath = join(folder, 'retry.jpg');
+      writeFileSync(retryPath, content);
+      const duplicate = new Error('duplicate key value violates unique constraint');
+      (duplicate as any).constraint_name = ASSET_CHECKSUM_CONSTRAINT;
+      mocks.asset.create.mockRejectedValue(duplicate);
+      mocks.asset.getUploadAssetIdByChecksum.mockResolvedValue(asset.id);
+
+      const retry = await sut.uploadAsset(authStub.user1, dto, { ...file(), originalPath: retryPath });
+
+      expect(retry).toEqual({ id: asset.id, status: AssetMediaStatus.DUPLICATE });
+      // only the retry's own copy is cleaned up; the original the DUPLICATE points at is still there
+      expect(mocks.job.queue).toHaveBeenCalledWith({
+        name: JobName.FileDelete,
+        data: { files: [retryPath, undefined] },
+      });
+      expect(existsSync(local)).toBe(true);
+      expect(mocks.asset.remove).not.toHaveBeenCalled();
+    });
   });
 });

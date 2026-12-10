@@ -178,6 +178,25 @@ describe('DiskStorageBackend', () => {
       });
     });
 
+    it('should refuse a relative key when it has no media location at all (null), never reading the cwd', async () => {
+      // an empty repository: any call into it would throw a TypeError instead
+      const absoluteOnly = new DiskStorageBackend(null, {} as StorageRepository);
+
+      for (const call of [
+        () => absoluteOnly.readAll('upload/a.jpg'),
+        () => absoluteOnly.exists('upload/a.jpg'),
+        () => absoluteOnly.stat('upload/a.jpg'),
+        () => absoluteOnly.delete('upload/a.jpg'),
+        () => absoluteOnly.deletePrefix('upload/'),
+        () => absoluteOnly.downloadToTemp('upload/a.jpg'),
+        () =>
+          absoluteOnly.getServeStrategy('upload/a.jpg', { contentType: 'image/jpeg', cacheControl: CacheControl.None }),
+      ]) {
+        await expect(call()).rejects.toThrow('cannot resolve relative key upload/');
+      }
+      await expect(absoluteOnly.downloadToTemp('/data/a.jpg')).resolves.toMatchObject({ tempPath: '/data/a.jpg' });
+    });
+
     it('should refuse to copy or stat a relative key before touching the disk', async () => {
       // an empty repository: any call into it would throw a TypeError instead
       const absoluteOnly = new DiskStorageBackend('', {} as StorageRepository);
@@ -438,18 +457,6 @@ describe('DiskStorageBackend', () => {
 
     it('should return zero for a missing prefix', async () => {
       await expect(backend.getPrefixUsage('thumbs/ghost/')).resolves.toBe(0);
-    });
-  });
-
-  describe('getReadableUrl', () => {
-    it('returns the resolved local path for a relative key', async () => {
-      await expect(backend.getReadableUrl('upload/admin/ab/cd/video.mp4')).resolves.toBe(
-        join(testDir, 'upload/admin/ab/cd/video.mp4'),
-      );
-    });
-
-    it('returns absolute paths unchanged', async () => {
-      await expect(backend.getReadableUrl('/data/library/video.mp4')).resolves.toBe('/data/library/video.mp4');
     });
   });
 });

@@ -76,6 +76,7 @@ describe('moveS3File', () => {
     };
 
     mocks.move.getByEntity.mockResolvedValue(void 0);
+    mocks.crypto.hashFile.mockResolvedValue(checksum);
     mocks.move.create.mockImplementation((entity) => Promise.resolve({ id: 'move-1', ...entity } as any));
     mocks.move.update.mockImplementation((id, entity) =>
       Promise.resolve({ entityId: 'asset-1', pathType: AssetPathType.Original, ...entity, id } as any),
@@ -151,12 +152,36 @@ describe('moveS3File', () => {
       expect(order(s3.delete)).toBeLessThan(order(mocks.move.delete));
     });
 
-    it('should not verify the checksum of a move it made itself', async () => {
+    it("should verify its copy's checksum before saving the new key, as upstream's cross-device move does", async () => {
       await moveS3File(request(), deps);
 
-      expect(s3.exists).not.toHaveBeenCalled();
+      expect(s3.downloadToTemp).toHaveBeenCalledWith(newKey);
+      expect(mocks.crypto.hashFile).toHaveBeenCalledWith('/tmp/staged');
+      expect(cleanup).toHaveBeenCalled();
+      expect(order(s3.copy)).toBeLessThan(order(mocks.crypto.hashFile));
+      expect(order(mocks.crypto.hashFile)).toBeLessThan(order(deps.savePath));
+    });
+
+    it('should delete the copy and keep the old key and the move row when its checksum differs', async () => {
+      mocks.crypto.hashFile.mockResolvedValue(Buffer.from('different', 'utf8'));
+
+      await moveS3File(request(), deps);
+
+      expect(s3.copy).toHaveBeenCalledWith(oldKey, newKey);
+      expect(s3.delete).toHaveBeenCalledExactlyOnceWith(newKey);
+      expect(deps.savePath).not.toHaveBeenCalled();
+      expect(mocks.move.delete).not.toHaveBeenCalled();
+      expect(mocks.logger.warn).toHaveBeenCalledWith(expect.stringContaining('File checksum mismatch'));
+    });
+
+    it('should only check the size of its copy when hash verification is disabled', async () => {
+      mocks.systemMetadata.get.mockResolvedValue({ storageTemplate: { hashVerificationEnabled: false } });
+
+      await moveS3File(request(), deps);
+
       expect(s3.downloadToTemp).not.toHaveBeenCalled();
       expect(mocks.crypto.hashFile).not.toHaveBeenCalled();
+      expect(deps.savePath).toHaveBeenCalledWith(newKey);
     });
 
     it('should make no disk calls', async () => {
@@ -443,8 +468,8 @@ describe('moveS3File', () => {
       expect(deps.savePath).toHaveBeenCalledWith(newKey);
       expect(s3.delete).toHaveBeenCalledWith(oldKey);
       expect(mocks.move.delete).toHaveBeenCalledWith('move-1');
-      expect(s3.downloadToTemp).not.toHaveBeenCalled();
-      expect(mocks.crypto.hashFile).not.toHaveBeenCalled();
+      // only the fresh copy is verified, not a leftover
+      expect(s3.downloadToTemp).toHaveBeenCalledExactlyOnceWith(newKey);
     });
 
     it('should accept the file at its new key after checking its size and checksum', async () => {
@@ -584,7 +609,8 @@ describe('moveS3File', () => {
         // the earlier move's leftover stays: its name may since belong to another asset
         expect(s3.delete).toHaveBeenCalledExactlyOnceWith(newKey);
         expect(mocks.move.delete).toHaveBeenCalledWith('move-1');
-        expect(s3.downloadToTemp).not.toHaveBeenCalled();
+        // only the fresh copy is verified
+        expect(s3.downloadToTemp).toHaveBeenCalledExactlyOnceWith(laterKey);
         expectNoDiskCalls();
       });
 

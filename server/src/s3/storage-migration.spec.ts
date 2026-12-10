@@ -1,14 +1,16 @@
 import { CompiledQuery, Driver, Kysely, PostgresAdapter, PostgresIntrospector, PostgresQueryCompiler } from 'kysely';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
-import { StorageFolder } from 'src/enum.js';
+import { StorageFolder, SystemMetadataKey } from 'src/enum.js';
 import { StorageRepository } from 'src/repositories/storage.repository.js';
 import { DiskStorageBackend } from 'src/s3/disk-storage.backend.js';
 import { S3StorageBackend } from 'src/s3/s3-storage.backend.js';
 import { StorageBackend } from 'src/s3/storage-backend.interface.js';
+import { MigrateStorageCommand, assertQuiescent, getRollbackWarnings } from 'src/s3/storage-migration.command.js';
 import {
   KyselyStorageMigrationDatabase,
   MigrationDirection,
@@ -18,10 +20,32 @@ import {
   StorageMigrationDatabase,
 } from 'src/s3/storage-migration.js';
 import { DB } from 'src/schema/index.js';
+import { describeS3Integration, s3TestEndpoint } from 'test/s3/integration.js';
 
 /** The four path columns as in-memory rows. */
+const sha1 = (content: string | Buffer) => createHash('sha1').update(content).digest();
+
 class FakeDatabase implements StorageMigrationDatabase {
-  rows: Array<{ table: string; column: string; path: string; isExternal?: boolean }> = [];
+  rows: Array<{
+    table: string;
+    column: string;
+    path: string;
+    isExternal?: boolean;
+    checksum?: Buffer;
+    fileModifiedAt?: Date;
+  }> = [];
+
+  getOriginals(path: string) {
+    return Promise.resolve(
+      this.rows
+        .filter((row) => row.table === 'asset' && row.path === path && row.checksum)
+        .map((row) => ({
+          checksum: row.checksum!,
+          checksumAlgorithm: 'sha1',
+          fileModifiedAt: row.fileModifiedAt ?? new Date(0),
+        })),
+    );
+  }
 
   getPaths({ table, column }: PathColumn, direction: MigrationDirection, mediaLocation: string) {
     return Promise.resolve(
@@ -55,6 +79,7 @@ class FakeDatabase implements StorageMigrationDatabase {
 /** An in-memory S3 with the calls the migration makes. */
 class FakeS3 implements Pick<StorageBackend, 'exists' | 'stat' | 'get' | 'put' | 'delete'> {
   objects = new Map<string, Buffer>();
+  contentTypes = new Map<string, string | undefined>();
   exists(key: string) {
     return Promise.resolve(this.objects.has(key));
   }
@@ -63,10 +88,14 @@ class FakeS3 implements Pick<StorageBackend, 'exists' | 'stat' | 'get' | 'put' |
     return object ? Promise.resolve({ size: object.length }) : Promise.reject(new Error('NotFound'));
   }
   get(key: string) {
-    return Promise.resolve({ stream: Readable.from([this.objects.get(key)!]) });
+    return Promise.resolve({
+      stream: Readable.from([this.objects.get(key)!]),
+      contentType: this.contentTypes.get(key),
+    });
   }
-  async put(key: string, source: Readable | Buffer) {
+  async put(key: string, source: Readable | Buffer, metadata?: { contentType?: string }) {
     this.objects.set(key, Buffer.isBuffer(source) ? source : await buffer(source));
+    this.contentTypes.set(key, metadata?.contentType);
   }
   delete(key: string) {
     this.objects.delete(key);
@@ -169,6 +198,126 @@ const runMigrationSuite = (
       expect(readFileSync(differs, 'utf8')).toBe('local');
     });
 
+    it('adopts an existing target only when its content is the source file, never on equal size alone', async () => {
+      // a stale copy of a sidecar, left by an earlier run, and the sidecar since edited to the same length
+      const edited = writeDisk(`library/${runId}/2024/edited.jpg.xmp`, '<xmp>new</xmp>');
+      const unchanged = writeDisk(`library/${runId}/2024/unchanged.jpg.xmp`, '<xmp>same</xmp>');
+      await s3.put(`library/${runId}/2024/edited.jpg.xmp`, Buffer.from('<xmp>old</xmp>'));
+      await s3.put(`library/${runId}/2024/unchanged.jpg.xmp`, Buffer.from('<xmp>same</xmp>'));
+      database.rows.push(
+        { table: 'asset_file', column: 'path', path: edited },
+        { table: 'asset_file', column: 'path', path: unchanged },
+      );
+      const options = {
+        direction: 'toS3' as const,
+        folders: new Set([StorageFolder.Library]),
+        deleteSource: true,
+        concurrency: 1,
+      };
+
+      const summary = await sut.run(await sut.plan(options), options);
+
+      expect(summary).toMatchObject({ reused: 1, failed: 1 });
+      // the edit survives: its row and source stay, the stale object is not adopted
+      expect(database.pathsOf('asset_file')).toEqual([edited, `library/${runId}/2024/unchanged.jpg.xmp`]);
+      expect(readFileSync(edited, 'utf8')).toBe('<xmp>new</xmp>');
+      const stale = await readS3(`library/${runId}/2024/edited.jpg.xmp`);
+      expect(stale.toString()).toBe('<xmp>old</xmp>');
+    });
+
+    it("adopts an existing original's target only when it matches the asset checksum", async () => {
+      const good = writeDisk(`upload/${runId}/dd/dd/good.jpg`, 'pixels-1');
+      const bad = writeDisk(`upload/${runId}/ee/ee/bad.jpg`, 'pixels-2');
+      await s3.put(`upload/${runId}/dd/dd/good.jpg`, Buffer.from('pixels-1'));
+      await s3.put(`upload/${runId}/ee/ee/bad.jpg`, Buffer.from('pixels-X'));
+      database.rows.push(
+        { table: 'asset', column: 'originalPath', path: good, checksum: sha1('pixels-1') },
+        { table: 'asset', column: 'originalPath', path: bad, checksum: sha1('pixels-2') },
+      );
+      const options = {
+        direction: 'toS3' as const,
+        folders: new Set([StorageFolder.Upload]),
+        deleteSource: true,
+        concurrency: 1,
+      };
+
+      expect(await sut.run(await sut.plan(options), options)).toMatchObject({ reused: 1, failed: 1 });
+      expect(database.pathsOf('asset')).toEqual([`upload/${runId}/dd/dd/good.jpg`, bad]);
+      expect(readFileSync(bad, 'utf8')).toBe('pixels-2');
+    });
+
+    it('does not repoint or delete an original whose source does not match the asset checksum', async () => {
+      const corrupt = writeDisk(`upload/${runId}/ff/ff/corrupt.jpg`, 'bit rot');
+      database.rows.push({ table: 'asset', column: 'originalPath', path: corrupt, checksum: sha1('original') });
+      const options = {
+        direction: 'toS3' as const,
+        folders: new Set([StorageFolder.Upload]),
+        deleteSource: true,
+        concurrency: 1,
+      };
+
+      expect(await sut.run(await sut.plan(options), options)).toMatchObject({ failed: 1, migrated: 0 });
+      expect(database.pathsOf('asset')).toEqual([corrupt]);
+      expect(readFileSync(corrupt, 'utf8')).toBe('bit rot');
+      expect(await s3.exists(`upload/${runId}/ff/ff/corrupt.jpg`)).toBe(false);
+    });
+
+    it('verifies an original copy against the asset checksum and gives it a content type', async () => {
+      const original = writeDisk(`upload/${runId}/gg/gg/photo.heic`, 'heic bytes');
+      database.rows.push({ table: 'asset', column: 'originalPath', path: original, checksum: sha1('heic bytes') });
+      const options = {
+        direction: 'toS3' as const,
+        folders: new Set([StorageFolder.Upload]),
+        deleteSource: true,
+        concurrency: 1,
+      };
+
+      expect(await sut.run(await sut.plan(options), options)).toMatchObject({ migrated: 1 });
+      const { stream, contentType } = await s3.get(`upload/${runId}/gg/gg/photo.heic`);
+      const copied = await buffer(stream);
+      expect(copied.toString()).toBe('heic bytes');
+      expect(contentType).toBe('image/heic');
+    });
+
+    it('gives an original moved back to disk its asset modification time', async () => {
+      const key = `upload/${runId}/hh/hh/old.jpg`;
+      const fileModifiedAt = new Date('2011-11-11T11:11:11.000Z');
+      await s3.put(key, Buffer.from('old photo'));
+      database.rows.push({
+        table: 'asset',
+        column: 'originalPath',
+        path: key,
+        checksum: sha1('old photo'),
+        fileModifiedAt,
+      });
+      const options = {
+        direction: 'toDisk' as const,
+        folders: new Set([StorageFolder.Upload]),
+        deleteSource: false,
+        concurrency: 1,
+      };
+
+      expect(await sut.run(await sut.plan(options), options)).toMatchObject({ migrated: 1 });
+      expect(statSync(join(mediaLocation, key)).mtime).toEqual(fileModifiedAt);
+    });
+
+    it('plans with a media location given with a trailing slash', async () => {
+      const original = writeDisk(`upload/${runId}/ii/ii/slash.jpg`, 'slash');
+      database.rows.push({ table: 'asset', column: 'originalPath', path: original });
+      const slashed = new StorageMigration(
+        database,
+        new DiskStorageBackend(mediaLocation, new StorageRepository({ setContext: () => {} } as any)),
+        s3,
+        `${mediaLocation}/`,
+        logger,
+      );
+
+      const rows = await slashed.plan({ direction: 'toS3', folders: new Set([StorageFolder.Upload]) });
+
+      expect(rows.map(({ path }) => path)).toEqual([original]);
+      expect(slashed.targetPath(original, 'toS3')).toBe(`upload/${runId}/ii/ii/slash.jpg`);
+    });
+
     it('skips a row whose file is gone', async () => {
       database.rows.push({ table: 'user', column: 'profileImagePath', path: join(mediaLocation, 'profile/u/x.jpg') });
       const options = {
@@ -225,8 +374,8 @@ runMigrationSuite('StorageMigration (in-memory S3)', () => {
   return { s3: s3 as unknown as StorageBackend, read: (key) => Promise.resolve(s3.objects.get(key)!) };
 });
 
-const endpoint = process.env.IMMICH_TEST_S3_ENDPOINT;
-describe.skipIf(!endpoint)('against a real S3 endpoint', () => {
+const endpoint = s3TestEndpoint;
+describeS3Integration('against a real S3 endpoint', () => {
   runMigrationSuite('StorageMigration (Garage)', () => {
     const s3 = new S3StorageBackend({
       endpoint,
@@ -272,6 +421,105 @@ const capture = () => {
   return { sut: new KyselyStorageMigrationDatabase(db), queries };
 };
 
+describe('a corrupting target', () => {
+  it('does not repoint or delete when the copy reads back different from what was sent', async () => {
+    const mediaLocation = mkdtempSync(join(tmpdir(), 'immich-migrate-'));
+    try {
+      const path = join(mediaLocation, 'thumbs/u/ab/cd/x_preview.jpeg');
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, 'preview');
+      const database = new FakeDatabase();
+      database.rows.push({ table: 'asset_file', column: 'path', path });
+      const s3 = new FakeS3();
+      // a store that silently flips a byte
+      s3.put = async (key: string, source: Readable | Buffer) => {
+        const data = Buffer.isBuffer(source) ? source : await buffer(source);
+        s3.objects.set(key, Buffer.concat([data.subarray(0, -1), Buffer.from('!')]));
+      };
+      const disk = new DiskStorageBackend(mediaLocation, new StorageRepository({ setContext: () => {} } as any));
+      const sut = new StorageMigration(database, disk, s3 as unknown as StorageBackend, mediaLocation, logger);
+      const options = {
+        direction: 'toS3' as const,
+        folders: new Set([StorageFolder.Thumbnails]),
+        deleteSource: true,
+        concurrency: 1,
+      };
+
+      expect(await sut.run(await sut.plan(options), options)).toMatchObject({ failed: 1 });
+      expect(database.pathsOf('asset_file')).toEqual([path]);
+      expect(readFileSync(path, 'utf8')).toBe('preview');
+      expect(s3.objects.size).toBe(0);
+    } finally {
+      rmSync(mediaLocation, { recursive: true, force: true });
+    }
+  });
+});
+
+const metadata = (state?: { isMaintenanceMode: boolean }) => ({ get: vi.fn().mockResolvedValue(state ?? null) });
+
+describe('migrate-storage quiescence', () => {
+  it('passes in maintenance mode', async () => {
+    const warn = vi.fn();
+    await expect(assertQuiescent(metadata({ isMaintenanceMode: true }) as any, false, warn)).resolves.toBeUndefined();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('refuses outside maintenance mode', async () => {
+    const systemMetadata = metadata({ isMaintenanceMode: false });
+    await expect(assertQuiescent(systemMetadata as any, false, vi.fn())).rejects.toThrow('not in maintenance mode');
+    expect(systemMetadata.get).toHaveBeenCalledWith(SystemMetadataKey.MaintenanceMode);
+    await expect(assertQuiescent(metadata() as any, false, vi.fn())).rejects.toThrow('not in maintenance mode');
+  });
+
+  it('lets --force through with a loud warning', async () => {
+    const warn = vi.fn();
+    await expect(assertQuiescent(metadata() as any, true, warn)).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('NOT in maintenance mode'));
+  });
+
+  it('refuses --write before touching storage or the database when not in maintenance mode', async () => {
+    const db = { connection: vi.fn() };
+    const configRepository = { getEnv: vi.fn() };
+    const sut = new MigrateStorageCommand(
+      db as any,
+      configRepository as any,
+      {} as any,
+      { setContext: vi.fn() } as any,
+      metadata({ isMaintenanceMode: false }) as any,
+    );
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const exitCode = process.exitCode;
+    try {
+      await sut.run([], { to: 's3', write: true });
+
+      expect(process.exitCode).toBe(1);
+      expect(error).toHaveBeenCalledWith(expect.stringContaining('not in maintenance mode'));
+      expect(db.connection).not.toHaveBeenCalled();
+      expect(configRepository.getEnv).not.toHaveBeenCalled();
+    } finally {
+      process.exitCode = exitCode;
+      error.mockRestore();
+    }
+  });
+});
+
+describe(getRollbackWarnings.name, () => {
+  const folders = new Set([StorageFolder.Upload, StorageFolder.Library]);
+
+  it('warns when folders moved back to disk still get new files in S3', () => {
+    const lines = getRollbackWarnings('toDisk', { backend: 's3', s3Folders: [StorageFolder.Upload] }, folders);
+    expect(lines.join('\n')).toContain('IMMICH_STORAGE_BACKEND=s3 still writes new files of upload to S3');
+  });
+
+  it('is quiet once new files go to disk, and when migrating to S3', () => {
+    expect(getRollbackWarnings('toDisk', { backend: 'disk', s3Folders: [] }, folders)).toEqual([]);
+    expect(getRollbackWarnings('toDisk', { backend: 's3', s3Folders: [StorageFolder.Thumbnails] }, folders)).toEqual(
+      [],
+    );
+    expect(getRollbackWarnings('toS3', { backend: 's3', s3Folders: [StorageFolder.Upload] }, folders)).toEqual([]);
+  });
+});
+
 describe(KyselyStorageMigrationDatabase.name, () => {
   it('selects disk paths under the media location, excluding external assets', async () => {
     const { sut, queries } = capture();
@@ -292,6 +540,17 @@ describe(KyselyStorageMigrationDatabase.name, () => {
     expect(queries[0].sql.replaceAll(/\s+/g, ' ').trim()).toBe(
       `SELECT DISTINCT "profileImagePath" AS "path" FROM "user" WHERE "profileImagePath" <> '' AND "profileImagePath" NOT LIKE '/%'`,
     );
+  });
+
+  it("reads an original's checksum and modification time by its path", async () => {
+    const { sut, queries } = capture();
+
+    await sut.getOriginals('/data/upload/a.jpg');
+
+    expect(queries[0].sql.replaceAll(/\s+/g, ' ').trim()).toBe(
+      'SELECT "checksum", "checksumAlgorithm", "fileModifiedAt" FROM "asset" WHERE "originalPath" = $1',
+    );
+    expect(queries[0].parameters).toEqual(['/data/upload/a.jpg']);
   });
 
   it('updates a path only where it still holds the old value', async () => {

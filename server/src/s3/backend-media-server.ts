@@ -1,28 +1,28 @@
 // Ported from open-noodle/gallery (AGPL-3.0), server/src/gallery/utils/backend-media-server.ts @ fe9175dd7.
 // Changes: Gallery face-crop helpers dropped; every write names the storage folder it writes to, so IMMICH_S3_FOLDERS
 // can keep generated files on disk while originals go to S3 (FORK.md).
-import { HttpException, HttpStatus } from '@nestjs/common';
 import type { Request } from 'express';
 import { CLS_REQ, ClsServiceManager } from 'nestjs-cls';
-import { randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname } from 'node:path';
 import { ThumbnailPathEntity } from 'src/cores/storage.core.js';
 import { AssetFileType, CacheControl, ImageFormat, ImmichHeader, JobName, StorageFolder } from 'src/enum.js';
 import { AssetRepository } from 'src/repositories/asset.repository.js';
 import { JobRepository } from 'src/repositories/job.repository.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
 import { StorageRepository } from 'src/repositories/storage.repository.js';
+import { putHashed } from 'src/s3/checksum.js';
 import { DiskStorageBackend } from 'src/s3/disk-storage.backend.js';
 import {
   ContentDisposition,
+  ImmichRangeNotSatisfiableResponse,
   ImmichRedirectResponse,
   ImmichStreamResponse,
   getResponseSignal,
 } from 'src/s3/media-response.js';
+import { newStagedFilePath } from 'src/s3/staging.js';
 import { RangeNotSatisfiableError, ServeStrategy, StorageBackend } from 'src/s3/storage-backend.interface.js';
-import { isS3Key, storageBackends } from 'src/s3/storage-backends.js';
+import { assertResolvablePath, isS3Key, storageBackends } from 'src/s3/storage-backends.js';
 import { getRelativeImagePath, getRelativeNestedPath, getRelativeProfileImagePath } from 'src/s3/storage-keys.js';
 import type { UploadFile } from 'src/types.js';
 import { ImmichFileResponse, ImmichMediaResponse, getFilenameExtension } from 'src/utils/file.js';
@@ -41,8 +41,10 @@ const CREDENTIAL_HEADERS = [
   ImmichHeader.SharedLinkSlug,
 ];
 
+const getRequest = () => ClsServiceManager.getClsService().get<Request | undefined>(CLS_REQ);
+
 const sendsHeaderCredential = () => {
-  const headers = ClsServiceManager.getClsService().get<Request | undefined>(CLS_REQ)?.headers;
+  const headers = getRequest()?.headers;
   if (!headers) {
     return false;
   }
@@ -86,6 +88,7 @@ export class BackendMediaServer {
   ): Promise<ImmichMediaResponse> {
     // disk files are served exactly as upstream serves them
     if (!isS3Key(filePath)) {
+      assertResolvablePath(filePath);
       return new ImmichFileResponse({ path: filePath, contentType, cacheControl, fileName });
     }
 
@@ -99,11 +102,12 @@ export class BackendMediaServer {
         disposition,
         range: options.range,
         signal: getResponseSignal(),
+        ...(getRequest()?.method === 'HEAD' && { head: true }),
         ...(sendsHeaderCredential() && { proxy: true }),
       });
     } catch (error) {
       if (error instanceof RangeNotSatisfiableError) {
-        throw new HttpException('Requested range not satisfiable', HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE);
+        return new ImmichRangeNotSatisfiableResponse({ size: error.size });
       }
       throw error;
     }
@@ -129,6 +133,8 @@ export class BackendMediaServer {
           cacheControl,
           fileName,
           disposition: responseDisposition,
+          etag: strategy.etag,
+          lastModified: strategy.lastModified,
         });
       }
     }
@@ -162,15 +168,6 @@ export class BackendMediaServer {
   }
 
   /**
-  Returns something ffmpeg/ffprobe can read directly: an absolute path as-is,
-  or a presigned URL for a storage-backend key. Unlike ensureLocalFile this
-  does NOT download the object, so it is safe to call inside a request handler.
-  */
-  getProbeInput(filePath: string): Promise<string> {
-    return this.backendFor(filePath).getReadableUrl(filePath);
-  }
-
-  /**
   The storage backend that owns `key`. An absolute path is read through the owning service's StorageRepository, so
   disk I/O goes where upstream code (and its specs) expect it.
   */
@@ -184,14 +181,20 @@ export class BackendMediaServer {
     return this.backendFor(path).exists(path, options);
   }
 
-  /** Deletes `path`: the backend's delete for an S3 key, upstream's unlink for anything else. */
-  deleteFile(path: string): Promise<void> {
-    return isS3Key(path) ? this.backendFor(path).delete(path) : this.deps.storageRepository.unlink(path);
+  /** Deletes `path`: the backend's delete for an S3 key, upstream's unlink for a disk path. */
+  async deleteFile(path: string): Promise<void> {
+    if (isS3Key(path)) {
+      return this.backendFor(path).delete(path);
+    }
+    assertResolvablePath(path);
+    return this.deps.storageRepository.unlink(path);
   }
 
   /** Copies `from` to `to`: upstream's copyFile between disk files, else a stream from one backend into the other. */
   async copyFile(from: string, to: string): Promise<void> {
     if (!isS3Key(from) && !isS3Key(to)) {
+      assertResolvablePath(from);
+      assertResolvablePath(to);
       return this.deps.storageRepository.copyFile(from, to);
     }
     const { stream } = await this.backendFor(from).get(from);
@@ -205,6 +208,7 @@ export class BackendMediaServer {
   async writeFileIfMissing(path: string, data: Buffer, contentType: string): Promise<boolean> {
     const { storageRepository } = this.deps;
     if (!isS3Key(path)) {
+      assertResolvablePath(path);
       if (await storageRepository.checkFileExists(path)) {
         return false;
       }
@@ -228,6 +232,7 @@ export class BackendMediaServer {
   */
   async writeSidecar(sidecarPath: string, write: (localPath: string) => Promise<unknown>): Promise<void> {
     if (!isS3Key(sidecarPath)) {
+      assertResolvablePath(sidecarPath);
       await write(sidecarPath);
       return;
     }
@@ -239,7 +244,7 @@ export class BackendMediaServer {
     if (sidecarExists) {
       localSidecar = await this.ensureLocalFile(sidecarPath);
     } else {
-      const tempPath = join(tmpdir(), `immich-sidecar-${randomUUID()}.xmp`);
+      const tempPath = newStagedFilePath('.xmp');
       localSidecar = {
         localPath: tempPath,
         cleanup: async () => {
@@ -319,10 +324,18 @@ export class BackendMediaServer {
   }
 
   /**
-  Moves a just-created upload (and its sidecar) to S3 when uploads live there: uploads each file, points the asset and
-  its sidecar row at the key and queues the local file's deletion. A failure here deletes what it uploaded and
-  rethrows, so the caller removes the asset row and the local files. On success `file` and `sidecarFile` name the
-  keys, so a later failure in the caller queues the uploaded objects (not the already-queued local files) for deletion.
+  Moves a just-created upload (and its sidecar) to S3 when uploads live there.
+
+  The asset row was inserted pointing at the local file, which stays the durable copy until S3 holds a verified one:
+  each file is streamed to its key while its SHA1 is computed, the SHA1 must equal the checksum the upload was
+  received with (a sidecar has none: its object must hold as many bytes as were sent) and the object's size the bytes
+  sent; only then is the row pointed at the key, and only after that is the local file deleted. When anything fails,
+  the object is removed and the row keeps the local path: a complete, servable asset (a stored path says where its
+  file is), so a DUPLICATE answer given meanwhile to a client retrying the upload always names an asset whose
+  original exists. `immich-admin migrate-storage --to s3` moves such leftovers later. An S3 failure is logged, never
+  thrown: the upload itself has succeeded.
+
+  On success `file` / `sidecarFile` name the keys, so a later failure in the caller deletes the objects.
   */
   async moveUploadToBackend(asset: { id: string; ownerId: string }, file: UploadFile, sidecarFile?: UploadFile) {
     const writeBackend = this.getRemoteWriteBackend(StorageFolder.Upload);
@@ -330,54 +343,86 @@ export class BackendMediaServer {
       return;
     }
 
-    const { assetRepository, jobRepository } = this.deps;
-    const backendFiles: string[] = [];
-    try {
-      const relativeKey = getRelativeNestedPath(
-        StorageFolder.Upload,
-        asset.ownerId,
-        `${asset.id}${getFilenameExtension(file.originalPath)}`,
-      );
-      const stream = createReadStream(file.originalPath);
-      await writeBackend.put(relativeKey, stream, {
-        contentType: mimeTypes.lookup(file.originalPath),
-      });
-      backendFiles.push(relativeKey);
-      await assetRepository.update({ id: asset.id, originalPath: relativeKey });
-      // Clean up the temp local file
-      await jobRepository.queue({ name: JobName.FileDelete, data: { files: [file.originalPath] } });
+    const { assetRepository } = this.deps;
+    const originalKey = getRelativeNestedPath(
+      StorageFolder.Upload,
+      asset.ownerId,
+      `${asset.id}${getFilenameExtension(file.originalPath)}`,
+    );
+    const isOriginalStored = await this.storeUpload(writeBackend, asset.id, file.originalPath, originalKey, {
+      checksum: file.checksum,
+      contentType: mimeTypes.lookup(file.originalPath),
+      repoint: () => assetRepository.update({ id: asset.id, originalPath: originalKey }),
+    });
+    if (!isOriginalStored) {
+      // the sidecar stays beside its original, on disk
+      return;
+    }
+    file.originalPath = originalKey;
 
-      if (sidecarFile) {
-        const sidecarKey = getRelativeNestedPath(StorageFolder.Upload, asset.ownerId, `${asset.id}.xmp`);
-        await writeBackend.put(sidecarKey, createReadStream(sidecarFile.originalPath));
-        backendFiles.push(sidecarKey);
-        await assetRepository.upsertFile({
-          assetId: asset.id,
-          path: sidecarKey,
-          type: AssetFileType.Sidecar,
-        });
-        await jobRepository.queue({
-          name: JobName.FileDelete,
-          data: { files: [sidecarFile.originalPath] },
-        });
+    if (!sidecarFile) {
+      return;
+    }
+    const sidecarKey = getRelativeNestedPath(StorageFolder.Upload, asset.ownerId, `${asset.id}.xmp`);
+    const isSidecarStored = await this.storeUpload(writeBackend, asset.id, sidecarFile.originalPath, sidecarKey, {
+      contentType: mimeTypes.lookup(sidecarKey),
+      repoint: () => assetRepository.upsertFile({ assetId: asset.id, path: sidecarKey, type: AssetFileType.Sidecar }),
+    });
+    if (isSidecarStored) {
+      sidecarFile.originalPath = sidecarKey;
+    }
+  }
+
+  /** One file of moveUploadToBackend: upload, verify, repoint the row, delete the local file. Returns whether it moved. */
+  private async storeUpload(
+    backend: StorageBackend,
+    assetId: string,
+    localPath: string,
+    key: string,
+    options: { checksum?: Buffer; contentType: string; repoint: () => Promise<unknown> },
+  ): Promise<boolean> {
+    const { logger, storageRepository } = this.deps;
+    try {
+      const sent = await putHashed(backend, key, createReadStream(localPath), { contentType: options.contentType });
+      if (options.checksum && !sent.checksum.equals(options.checksum)) {
+        throw new Error(
+          `checksum mismatch: sent ${sent.checksum.toString('hex')}, upload checksum ${options.checksum.toString('hex')}`,
+        );
+      }
+      const { size } = await backend.stat(key);
+      if (size !== sent.size) {
+        throw new Error(`size mismatch: the object holds ${size} bytes, ${sent.size} were sent`);
       }
     } catch (error: Error | any) {
-      for (const key of backendFiles) {
-        try {
-          await writeBackend.delete(key);
-        } catch (deleteError: Error | any) {
-          this.deps.logger.error(
-            `Failed to delete incomplete upload file ${key} for asset ${asset.id}: ${deleteError}`,
-            deleteError?.stack,
-          );
-        }
+      logger.error(
+        `Failed to store ${localPath} of asset ${assetId} in S3 as ${key}; it stays on disk until ` +
+          `\`immich-admin migrate-storage --to s3\` moves it: ${error?.message ?? error}`,
+        error?.stack,
+      );
+      try {
+        await backend.delete(key);
+      } catch (deleteError: Error | any) {
+        logger.error(`Failed to delete incomplete upload ${key} of asset ${assetId}: ${deleteError}`);
       }
-      throw error;
+      return false;
     }
 
-    file.originalPath = backendFiles[0];
-    if (sidecarFile) {
-      sidecarFile.originalPath = backendFiles[1];
+    try {
+      await options.repoint();
+    } catch (error: Error | any) {
+      // the row may or may not point at the key now: keep both copies, so whichever it names exists
+      logger.error(
+        `Failed to point asset ${assetId} at ${key}; kept both ${localPath} and the object: ${error?.message ?? error}`,
+        error?.stack,
+      );
+      return false;
     }
+
+    try {
+      await storageRepository.unlink(localPath);
+    } catch (error: Error | any) {
+      logger.warn(`Uploaded ${key}, but could not delete the local copy ${localPath}: ${error?.message ?? error}`);
+    }
+    return true;
   }
 }

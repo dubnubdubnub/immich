@@ -3,6 +3,7 @@
 import { StorageFolder } from 'src/enum.js';
 import { isDiskPath, type DiskStorageBackend } from 'src/s3/disk-storage.backend.js';
 import type { S3StorageBackend } from 'src/s3/s3-storage.backend.js';
+import { S3_CAPABLE_FOLDERS } from 'src/s3/s3.config.js';
 import type { StorageBackend } from 'src/s3/storage-backend.interface.js';
 
 /**
@@ -48,3 +49,19 @@ export const storageBackends: {
 
 /** Whether `path` names an S3 object: a relative key while S3 is configured. Anything else is upstream's disk path. */
 export const isS3Key = (path: string) => !!path && !isDiskPath(path) && !!storageBackends.s3Backend;
+
+/**
+Throws for an S3 key (a relative `<storage folder>/…` path) while no bucket is configured: a key nothing can read
+(IMMICH_S3_BUCKET was removed with keys still in the database), which upstream's disk code would otherwise resolve
+against the working directory. Other paths are passed on as upstream would.
+*/
+export const assertResolvablePath = (path: string) => {
+  if (
+    path &&
+    !isDiskPath(path) &&
+    !storageBackends.s3Backend &&
+    (S3_CAPABLE_FOLDERS as readonly string[]).includes(path.split('/', 1)[0])
+  ) {
+    throw new Error(`${path} is an S3 key, but no S3 bucket is configured (IMMICH_S3_BUCKET)`);
+  }
+};

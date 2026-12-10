@@ -1,16 +1,22 @@
 // Fork-only (dubnubdubnub/immich s3): `immich-admin migrate-storage`, see FORK.md and src/s3/storage-migration.ts.
-import { Kysely } from 'kysely';
+import { Kysely, sql } from 'kysely';
 import { Command, CommandRunner, Option } from 'nest-commander';
 import { InjectKysely } from 'nestjs-kysely';
 import { existsSync } from 'node:fs';
-import { StorageFolder } from 'src/enum.js';
+import { DatabaseLock, StorageFolder, SystemMetadataKey } from 'src/enum.js';
 import { ConfigRepository } from 'src/repositories/config.repository.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
 import { StorageRepository } from 'src/repositories/storage.repository.js';
+import { SystemMetadataRepository } from 'src/repositories/system-metadata.repository.js';
 import { initStorageBackends } from 'src/s3/init.js';
-import { S3_CAPABLE_FOLDERS } from 'src/s3/s3.config.js';
+import { S3StorageEnv, S3_CAPABLE_FOLDERS } from 'src/s3/s3.config.js';
 import { storageBackends } from 'src/s3/storage-backends.js';
-import { KyselyStorageMigrationDatabase, MigrationDirection, StorageMigration } from 'src/s3/storage-migration.js';
+import {
+  KyselyStorageMigrationDatabase,
+  MigrationDirection,
+  StorageMigration,
+  normalizeMediaLocation,
+} from 'src/s3/storage-migration.js';
 import { DB } from 'src/schema/index.js';
 import { detectMediaLocation } from 'src/utils/storage.js';
 
@@ -20,12 +26,69 @@ type Options = {
   write?: boolean;
   deleteSource?: boolean;
   concurrency?: number;
+  force?: boolean;
+};
+
+const banner = (lines: string[]) => ['', '!'.repeat(100), ...lines.map((line) => `!! ${line}`), '!'.repeat(100), ''];
+
+/**
+Warnings for a rollback (`--to disk`) while new files of the folders being moved back are still configured to be
+written to S3: they would keep landing in the bucket, leaving the library split.
+*/
+export const getRollbackWarnings = (
+  direction: MigrationDirection,
+  env: Pick<S3StorageEnv, 'backend' | 's3Folders'>,
+  folders: ReadonlySet<StorageFolder>,
+): string[] => {
+  if (direction !== 'toDisk' || env.backend !== 's3') {
+    return [];
+  }
+  const stillS3 = env.s3Folders.filter((folder) => folders.has(folder));
+  if (stillS3.length === 0) {
+    return [];
+  }
+  return banner([
+    `IMMICH_STORAGE_BACKEND=s3 still writes new files of ${stillS3.join(', ')} to S3.`,
+    'Files moved back to disk now stay there, but every new upload/thumbnail of those folders will go to S3 again.',
+    'For a rollback, set IMMICH_STORAGE_BACKEND=disk (keep IMMICH_S3_BUCKET so leftover keys stay readable) before',
+    'starting the server again, and re-run this command afterwards to move what was written meanwhile.',
+  ]);
+};
+
+/**
+Refuses a writing run unless Immich is quiescent: in maintenance mode, where no API or job worker runs (and a server
+that starts meanwhile boots into maintenance mode too). `--force` skips the check for an operator who has stopped
+every server process some other way, with a loud warning.
+*/
+export const assertQuiescent = async (
+  systemMetadataRepository: Pick<SystemMetadataRepository, 'get'>,
+  force: boolean,
+  warn: (message: string) => void,
+) => {
+  const state = await systemMetadataRepository.get(SystemMetadataKey.MaintenanceMode);
+  if (state?.isMaintenanceMode) {
+    return;
+  }
+  if (force) {
+    for (const line of banner([
+      '--force: Immich is NOT in maintenance mode. Migrating while a server runs can lose uploads, edits and',
+      'generated files written during the run. Continue only if every server and microservices process is stopped.',
+    ])) {
+      warn(line);
+    }
+    return;
+  }
+  throw new Error(
+    'Immich is not in maintenance mode. Stop the server (scale it to 0) and run `immich-admin enable-maintenance-mode` ' +
+      'before migrating with --write, then `immich-admin disable-maintenance-mode` afterwards (see FORK.md). ' +
+      '--force skips this check.',
+  );
 };
 
 @Command({
   name: 'migrate-storage',
   description:
-    'Copy files between the media location and S3 and repoint the database (dry run unless --write). Stop the server first.',
+    'Copy files between the media location and S3 and repoint the database (dry run unless --write). --write needs maintenance mode.',
 })
 export class MigrateStorageCommand extends CommandRunner {
   constructor(
@@ -33,6 +96,7 @@ export class MigrateStorageCommand extends CommandRunner {
     private configRepository: ConfigRepository,
     private storageRepository: StorageRepository,
     private logger: LoggingRepository,
+    private systemMetadataRepository: SystemMetadataRepository,
   ) {
     super();
     this.logger.setContext(MigrateStorageCommand.name);
@@ -61,6 +125,14 @@ export class MigrateStorageCommand extends CommandRunner {
     return true;
   }
 
+  @Option({
+    flags: '--force',
+    description: 'with --write: run even though Immich is not in maintenance mode (only with every server stopped)',
+  })
+  parseForce() {
+    return true;
+  }
+
   @Option({ flags: '--concurrency <n>', description: 'files copied in parallel (default 4)' })
   parseConcurrency(value: string) {
     const concurrency = Number(value);
@@ -72,7 +144,12 @@ export class MigrateStorageCommand extends CommandRunner {
 
   async run(_params: string[], options: Options): Promise<void> {
     try {
-      await this.migrate(options);
+      if (options.write) {
+        await assertQuiescent(this.systemMetadataRepository, !!options.force, (line) => console.warn(line));
+        await this.withMaintenanceLock(() => this.migrate(options));
+      } else {
+        await this.migrate(options);
+      }
     } catch (error: any) {
       console.error(`migrate-storage failed: ${error.message}`);
       process.exitCode = 1;
@@ -85,7 +162,7 @@ export class MigrateStorageCommand extends CommandRunner {
     }
     const direction: MigrationDirection = options.to === 's3' ? 'toS3' : 'toDisk';
     const env = this.configRepository.getEnv().storage;
-    const mediaLocation = detectMediaLocation(env.mediaLocation, existsSync);
+    const mediaLocation = normalizeMediaLocation(detectMediaLocation(env.mediaLocation, existsSync));
     initStorageBackends(env, mediaLocation, this.storageRepository, this.logger);
 
     const s3 = storageBackends.s3Backend;
@@ -103,6 +180,10 @@ export class MigrateStorageCommand extends CommandRunner {
         // new files of these folders would keep landing on disk, leaving the library split
         throw new Error(`Folders not in IMMICH_S3_FOLDERS cannot be migrated to S3: ${notWritten.join(', ')}`);
       }
+    }
+    const rollbackWarnings = getRollbackWarnings(direction, env, folders);
+    for (const line of rollbackWarnings) {
+      console.warn(line);
     }
     // fail before planning when the bucket cannot be reached
     await s3.exists('__immich_connection_test__');
@@ -148,6 +229,33 @@ export class MigrateStorageCommand extends CommandRunner {
     if (summary.failed > 0) {
       process.exitCode = 1;
     }
+    for (const line of rollbackWarnings) {
+      console.warn(line);
+    }
+  }
+
+  /**
+  Holds upstream's maintenance-operation advisory lock for the run, on a connection of its own: a server that starts
+  meanwhile (outside maintenance mode) waits for it in Workers.waitForFreeLock, and a maintenance restore or rollback
+  cannot run at the same time.
+  */
+  private async withMaintenanceLock(run: () => Promise<void>) {
+    await this.db.connection().execute(async (connection) => {
+      const lock = DatabaseLock.MaintenanceOperation;
+      const { rows } = await sql<{ locked: boolean }>`SELECT pg_try_advisory_lock(${lock}) AS "locked"`.execute(
+        connection,
+      );
+      if (!rows[0]?.locked) {
+        throw new Error(
+          'Another maintenance operation (or a starting server) holds the maintenance lock; try again later',
+        );
+      }
+      try {
+        await run();
+      } finally {
+        await sql`SELECT pg_advisory_unlock(${lock})`.execute(connection);
+      }
+    });
   }
 
   private parseFolderList(
