@@ -35,22 +35,45 @@ on includes, among others:
   a relative path (`upload/<user>/ab/cd/<id>.jpg`) is an S3 object key. Both live side by side in the same columns
   (`asset.originalPath`, `asset_file.path`, `person.thumbnailPath`, `user.profileImagePath`), so there is **no schema
   change** and an existing library keeps working while it is migrated.
-- **Writes are chosen per storage folder** (`IMMICH_S3_FOLDERS`). New uploads are written to disk as upstream does,
-  then moved into the bucket if `upload` is an S3 folder. Generated files (thumbs, encoded video, person thumbnails,
-  profile images) are rendered locally and uploaded only if their folder is an S3 folder; otherwise they stay at
-  upstream's disk path. `upload` and `library` are one kind (originals + sidecars): a storage template move keeps a
-  file in the backend that holds it. Database backups are always on disk.
+- **Writes are chosen per storage folder** (`IMMICH_S3_FOLDERS`). Generated files (thumbs, encoded video, person
+  thumbnails, profile images) are rendered locally and uploaded only if their folder is an S3 folder; otherwise they
+  stay at upstream's disk path. `upload` and `library` are one kind (originals + sidecars): a storage template move
+  keeps a file in the backend that holds it. Database backups are always on disk.
+- **New uploads: the row always names a durable copy.** Upstream writes the upload to disk, then inserts the asset row
+  (whose checksum makes a retried upload a `DUPLICATE`). This fork keeps that order and then moves the file into the
+  bucket inside the same request: stream it to `upload/<user>/xx/yy/<asset id>.<ext>` while hashing it, require the
+  SHA1 to equal the checksum the upload arrived with and the stored object's size to equal the bytes sent, point the
+  row at the key, and only then delete the local file (`BackendMediaServer.moveUploadToBackend`). If any step fails
+  the object is removed, the error logged, and the asset simply **stays on disk** (an absolute path is a disk file),
+  the upload still succeeds, and nothing removes the row. So a `DUPLICATE` answered to a client retrying while the S3
+  upload runs, or after it failed, always names an asset whose original exists. Leftovers are moved by
+  `immich-admin migrate-storage --to s3` (look for `Failed to store … in S3` in the log). Chosen over uploading to S3
+  before the insert, which needs a pre-generated asset id threaded through upstream's `uploadAsset` and every
+  following line that reads `file.originalPath` (a larger upstream hunk), and over a background job, which needs a new
+  job type (enum, queue wiring, OpenAPI); this keeps the one-line hook upstream already had. The cost: the request
+  waits for the S3 upload, as it did before.
 - **Tools get local files.** exiftool, sharp and ffmpeg run on a temp copy of an S3 original (`downloadToTemp`, under
-  `os.tmpdir()`), removed when the job ends. An HLS (real-time transcoding) session stages the original once for the
-  session. ffprobe can use a 60 s presigned URL (`getReadableUrl`).
+  `os.tmpdir()`), removed when the job ends and also when the download fails. An HLS (real-time transcoding) session
+  stages the original once for the session. Staged copies are named `immich-s3-staged-<uuid>.<ext>`; at startup each
+  worker removes such files older than 24 h (judged by ctime) that a killed process left behind, and nothing else.
 - **Serving.** `IMMICH_S3_SERVE_MODE=proxy` (this fork's default) streams objects through the server and forwards the
-  client's `Range` header, so `<video>` seeking works (206). `redirect` sends the client a presigned URL instead —
-  only usable when browsers and apps can reach the S3 endpoint. Requests that authenticate with a header (API key,
-  bearer token) are always proxied so the credential is not replayed to the S3 host.
-- **Storage template** moves of S3 originals are server-side copies (multipart copy above 5 GiB), a size check, the
-  DB update, then a delete; `move_history` is used as upstream does, so interrupted moves resume.
-- **Integrity checks** (Admin → Integrity) only read the disk, so they are skipped while a bucket is configured;
-  report deletion still works.
+  client's `Range` header, so `<video>` seeking works (206). Only one well-formed byte range is forwarded; a malformed,
+  reversed or multi-range header is ignored (200 with the whole object). An unsatisfiable range is a 416 with
+  `Content-Range: bytes */<size>`. `HEAD` is answered from `HeadObject` without reading the body (and never
+  redirected: a presigned URL is signed for GET). Proxied responses carry the object's `ETag` and `Last-Modified`;
+  a stream that fails mid-body destroys the response, so the client sees a broken download instead of a hang.
+  `redirect` sends the client a presigned URL instead — only usable when browsers and apps can reach the S3 endpoint.
+  Requests that authenticate with a header (API key, bearer token) are always proxied so the credential is not
+  replayed to the S3 host.
+- **A relative path needs a bucket.** A stored key read while `IMMICH_S3_BUCKET` is unset fails loudly (serving,
+  deleting, copying, staging) instead of being resolved against the working directory. For the same reason
+  `IMMICH_MEDIA_LOCATION` must be absolute (a startup error otherwise; upstream's defaults are).
+- **Storage template** moves of S3 originals are server-side copies (multipart copy above 5 GiB), verified as
+  upstream's cross-device move is (size, then SHA1 against `asset.checksum` when `storageTemplate.hashVerificationEnabled`),
+  the DB update, then a delete; `move_history` is used as upstream does, so interrupted moves resume.
+- **Integrity checks** (Admin → Integrity) only read the disk, so they are skipped while a bucket is configured. So
+  is acting on reports — the report-deletion jobs and the per-report delete endpoint trash assets, delete
+  `asset_file` rows and unlink paths, and a report written before a migration would trash a healthy S3 asset.
 - **User deletion** removes the user's S3 prefixes (`upload/<id>/`, `thumbs/<id>/`, `encoded-video/<id>/`,
   `profile/<id>/`, `library/<label or id>/`) alongside upstream's disk folders.
 
@@ -101,20 +124,41 @@ Longhorn volume.
 Copies files between the media location and the bucket and repoints the four path columns. No schema change, no log
 table: running it the other way (`--to disk`) is the rollback. Dry run unless `--write`.
 
+**`--write` refuses to run unless Immich is in maintenance mode** (no API or job worker runs then, and a server that
+starts meanwhile boots into maintenance mode too). For the run it also holds upstream's maintenance-operation
+advisory lock, so a server starting outside maintenance mode waits for it. `--force` skips the maintenance-mode check
+(not the lock) with a loud warning; use it only when every server process is stopped some other way.
+
+Recommended: run it as a one-off Kubernetes `Job` from the server image, with the same env and volumes as the server,
+while the server Deployment is scaled to 0:
+
 ```sh
-# in the server container, with the S3 env set and the server stopped (or in maintenance mode)
+kubectl scale deploy/immich-server --replicas=0
+# the Job's command:
+immich-admin enable-maintenance-mode
 immich-admin migrate-storage --to s3                      # dry run: counts per column, sample paths
-immich-admin migrate-storage --to s3 --write              # copy, verify size, update rows; sources kept
+immich-admin migrate-storage --to s3 --write              # copy, verify, update rows; sources kept
 immich-admin migrate-storage --to s3 --write --delete-source --concurrency 8
-immich-admin migrate-storage --to disk --write            # back to the media location
+immich-admin disable-maintenance-mode
+# then
+kubectl scale deploy/immich-server --replicas=1
 ```
 
-`--folders` defaults to `IMMICH_S3_FOLDERS` (to S3) or every S3-capable folder (to disk); migrating a folder to S3
-that is not in `IMMICH_S3_FOLDERS` is refused. Per file: a missing source is skipped, an existing target of equal size
-is adopted, a target of a different size fails (never overwritten), the copy's size is verified, and the row is
-updated only if it still holds the old path. External-library files are never moved. Re-running is safe.
+`immich-admin migrate-storage --to disk --write` moves files back to the media location (the rollback). Set
+`IMMICH_STORAGE_BACKEND=disk` first (keep `IMMICH_S3_BUCKET` so leftover keys stay readable): while new files of the
+folders being moved back are still configured to go to S3, the command prints a loud warning before and after.
 
-## Upstream files touched (24 server files + `server/package.json` + `pnpm-lock.yaml`)
+`--folders` defaults to `IMMICH_S3_FOLDERS` (to S3) or every S3-capable folder (to disk); migrating a folder to S3
+that is not in `IMMICH_S3_FOLDERS` is refused. Per file: a missing source is skipped. The copy is hashed (SHA1) while
+it streams and then read back and hashed; an original must match `asset.checksum` both times, any other file (sidecar,
+thumbnail, encoded video, profile image) must read back as what was sent. An existing target is adopted only on the
+same terms — never on its size alone, so a stale copy of a since-edited sidecar is not — and is never overwritten.
+Nothing is repointed or deleted until the copy is verified; the row is updated only if it still holds the old path,
+and `--delete-source` deletes a source only after that. Copies to S3 get a content type; originals moved to disk get
+their asset's `fileModifiedAt` as mtime. `IMMICH_MEDIA_LOCATION` may end in `/`. External-library files are never
+moved. Re-running is safe.
+
+## Upstream files touched (25 server files + `server/package.json` + `pnpm-lock.yaml`)
 
 Every hunk is marked `fork:`. See [`fork/ownership.yml`](fork/ownership.yml) for the same list in machine-readable
 form; `fork/check-surface.sh` verifies the branch touches nothing else.
@@ -126,9 +170,9 @@ form; `fork/check-surface.sh` verifies the branch touches nothing else.
 | `server/src/repositories/config.repository.ts` | `EnvData.storage` gains the parsed S3 settings |
 | `server/test/repositories/config.repository.mock.ts` | S3 defaults; `storage` overrides merge |
 | `server/src/services/base.service.ts` | lazy `backendMedia` helper on every service |
-| `server/src/services/storage.service.ts` | backend registry set up at bootstrap; `FileDelete` deletes keys |
+| `server/src/services/storage.service.ts` | backend registry set up at bootstrap; `FileDelete` goes through `backendMedia.deleteFile` |
 | `server/src/commands/index.ts` | registers `migrate-storage` |
-| `server/src/utils/file.ts` | `sendFile` writes redirect/stream responses; abort on client close; 416 kept |
+| `server/src/utils/file.ts` | `sendFile` writes redirect/stream/416 responses; abort on client close |
 | `server/src/controllers/asset-media.controller.ts` | `Range` forwarded to original/playback; thumbnail accepts backend responses |
 | `server/src/services/asset-media.service.ts` | serve via backend; move new uploads to S3 |
 | `server/src/services/asset-file.service.ts` | asset file download via backend |
@@ -145,11 +189,12 @@ form; `fork/check-surface.sh` verifies the branch touches nothing else.
 | `server/src/repositories/machine-learning.repository.ts` | ML image payload read from S3 for a key |
 | `server/src/cores/storage.core.ts` | key moves delegated to `moveS3File`; key-aware path predicates |
 | `server/src/services/storage-template.service.ts` | template root and destination check in the original's backend |
-| `server/src/services/job.service.ts` | integrity jobs skipped with S3 |
+| `server/src/services/job.service.ts` | integrity jobs (report deletion included) skipped with S3 |
+| `server/src/services/integrity.service.ts` | per-report delete endpoint refused with S3 |
 
 Fork-owned (new) files: `FORK.md`, `fork/`, `.github/workflows/s3-image.yml`, `server/src/s3/**` (backends,
-registry, config, media server, key helpers, S3 moves, template helpers, zip helpers, migration + command, specs),
-`server/test/s3/garage.sh`.
+registry, config, media server, key helpers, S3 moves, template helpers, zip helpers, checksum and staging helpers,
+migration + command, specs), `server/test/s3/` (`garage.sh`, the integration gate).
 
 | Gallery source | Here |
 | --- | --- |
@@ -170,7 +215,8 @@ registry, config, media server, key helpers, S3 moves, template helpers, zip hel
   template support; a fresh fork has none.
 - **`s3Storage` server feature flag**: would change the OpenAPI spec and generated SDKs.
 - **S3 storage-usage accounting**: Gallery-only admin feature (needs tables).
-- **Upload error-path reordering** (Gallery #569): upstream's cleanup already removes the asset row on a failed move.
+- **Upload error-path reordering** (Gallery #569): replaced by keeping a failed S3 upload on disk (see Design), so
+  the move never makes upstream's cleanup remove the asset row.
 - **Gallery features with their own S3 handling** (video trim, data-saver video, spatial scenes, video faces, shared
   spaces): not part of upstream Immich.
 
@@ -180,16 +226,19 @@ registry, config, media server, key helpers, S3 moves, template helpers, zip hel
   plus fork specs (env parsing, per-folder registry, service behavior with S3 originals, zip, migration).
 - Integration against a real S3 server, no Docker: `server/test/s3/garage.sh start` launches a throwaway single-node
   Garage (`brew install garage`, or a release binary) and prints `IMMICH_TEST_S3_*`; with those exported,
-  `s3-storage.backend.integration.spec.ts` and the Garage half of `storage-migration.spec.ts` run (skipped otherwise).
+  `s3-storage.backend.integration.spec.ts` and the Garage half of `storage-migration.spec.ts` run. Without them they
+  are skipped — unless `IMMICH_TEST_S3_REQUIRED=1`, which CI sets: then they fail.
 
 ```sh
 cd server
 eval "$(test/s3/garage.sh start)"
+export IMMICH_TEST_S3_REQUIRED=1
 pnpm run check && pnpm run lint && pnpm test --run
 test/s3/garage.sh stop
 ```
 
-CI (`s3-image.yml`) runs format, lint, typecheck and the whole unit suite with Garage before building the image.
+CI (`s3-image.yml`, every action pinned to a commit SHA) runs `fork/check-surface.sh`, format, lint, typecheck, the
+s3 specs and then the whole unit suite with Garage (`IMMICH_TEST_S3_REQUIRED=1`) before building the image.
 
 ## Rebase procedure (new upstream release)
 

@@ -38,16 +38,16 @@ extended:
     - path: server/src/services/base.service.ts
       why: lazy `backendMedia` (BackendMediaServer) on every service
     - path: server/src/services/storage.service.ts
-      why: initStorageBackends on bootstrap; FileDelete deletes S3 keys
+      why: initStorageBackends on bootstrap; FileDelete goes through backendMedia.deleteFile (S3 keys, guarded paths)
     - path: server/src/commands/index.ts
       why: registers `immich-admin migrate-storage`
   serving:
     - path: server/src/utils/file.ts
-      why: sendFile writes redirect/stream responses, ties backend reads to the response, keeps 416
+      why: sendFile writes redirect/stream/416 responses (BackendMediaResponse), ties backend reads to the response
     - path: server/src/controllers/asset-media.controller.ts
       why: forwards Range to downloadOriginal/playbackVideo; thumbnail accepts stream/redirect responses
     - path: server/src/services/asset-media.service.ts
-      why: original/thumbnail/playback served through the backend; new uploads moved to S3
+      why: original/thumbnail/playback served through the backend; new uploads moved to S3 (kept on disk on failure)
     - path: server/src/services/asset-file.service.ts
       why: asset file download served through the backend
     - path: server/src/services/person.service.ts
@@ -79,7 +79,9 @@ extended:
     - path: server/src/services/storage-template.service.ts
       why: template root/destination check in the original's backend
     - path: server/src/services/job.service.ts
-      why: integrity-check jobs skipped while S3 is configured
+      why: integrity-check jobs (report deletion included) skipped while S3 is configured
+    - path: server/src/services/integrity.service.ts
+      why: per-report delete endpoint refused while S3 is configured (it trashes assets / unlinks paths)
 
 # Not ported from Gallery (see FORK.md "Not ported").
 not_ported:
