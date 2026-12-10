@@ -4,7 +4,7 @@
 import { HttpException } from '@nestjs/common';
 import { Response } from 'express';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { Readable } from 'node:stream';
+import { Readable, pipeline } from 'node:stream';
 import { CacheControl } from 'src/enum.js';
 
 export type ContentDisposition = 'inline' | 'attachment';
@@ -34,14 +34,29 @@ export class ImmichStreamResponse {
   public readonly cacheControl!: CacheControl;
   public readonly fileName?: string;
   public readonly disposition?: ContentDisposition;
+  public readonly etag?: string;
+  public readonly lastModified?: Date;
 
   constructor(response: ImmichStreamResponse) {
     Object.assign(this, response);
   }
 }
 
-export const isBackendMediaResponse = (value: unknown): value is ImmichRedirectResponse | ImmichStreamResponse =>
-  value instanceof ImmichRedirectResponse || value instanceof ImmichStreamResponse;
+/** A `Range` the object cannot satisfy: a 416 that names the object's size, as RFC 9110 §15.5.17 asks. */
+export class ImmichRangeNotSatisfiableResponse {
+  public readonly size!: number;
+
+  constructor(response: ImmichRangeNotSatisfiableResponse) {
+    Object.assign(this, response);
+  }
+}
+
+export type BackendMediaResponse = ImmichRedirectResponse | ImmichStreamResponse | ImmichRangeNotSatisfiableResponse;
+
+export const isBackendMediaResponse = (value: unknown): value is BackendMediaResponse =>
+  value instanceof ImmichRedirectResponse ||
+  value instanceof ImmichStreamResponse ||
+  value instanceof ImmichRangeNotSatisfiableResponse;
 
 // The signal sendFile aborts when its response closes, for the handler it runs: services pass it
 // to storage backends so a read opened for the response lives no longer than the response does.
@@ -64,14 +79,22 @@ const setCacheControl = (res: Response, cacheControl: CacheControl, headers: Rec
 };
 
 /**
-Writes a redirect or stream response. Returns false for anything else (an upstream ImmichFileResponse), which
+Writes a redirect, stream or 416 response. Returns false for anything else (an upstream ImmichFileResponse), which
 sendFile then serves from disk as upstream does.
 */
 export const sendBackendResponse = (
   res: Response,
   file: unknown,
   cacheControlHeaders: Record<CacheControl, string | null>,
+  logger?: { warn: (message: string) => void },
 ): boolean => {
+  if (file instanceof ImmichRangeNotSatisfiableResponse) {
+    res.status(416);
+    res.header('Content-Range', `bytes */${file.size}`);
+    res.end();
+    return true;
+  }
+
   if (file instanceof ImmichRedirectResponse) {
     let parsed: URL;
     try {
@@ -122,7 +145,26 @@ export const sendBackendResponse = (
     if (file.fileName) {
       res.header('Content-Disposition', getContentDispositionHeader(file.disposition ?? 'inline', file.fileName));
     }
-    file.stream.pipe(res);
+    if (file.etag) {
+      res.header('ETag', file.etag);
+    }
+    if (file.lastModified) {
+      res.header('Last-Modified', file.lastModified.toUTCString());
+    }
+    // pipeline, not pipe: a source that fails mid-body (an S3 read cut off, an idle timeout) destroys the response,
+    // so the client sees a truncated, broken response at once instead of waiting on an open one forever
+    pipeline(file.stream, res, (error) => {
+      if (error && !res.destroyed) {
+        res.destroy(error);
+      }
+      if (
+        error &&
+        error.name !== 'AbortError' &&
+        (error as NodeJS.ErrnoException).code !== 'ERR_STREAM_PREMATURE_CLOSE'
+      ) {
+        logger?.warn(`Backend stream failed mid-response: ${error.message}`);
+      }
+    });
     return true;
   }
 

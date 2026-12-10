@@ -1,4 +1,4 @@
-import { HttpException, HttpStatus, NotFoundException, StreamableFile } from '@nestjs/common';
+import { NotFoundException, StreamableFile } from '@nestjs/common';
 import { NextFunction, Response } from 'express';
 import { access, constants } from 'node:fs/promises';
 import { basename, extname } from 'node:path';
@@ -6,12 +6,7 @@ import { promisify } from 'node:util';
 import { CacheControl } from 'src/enum.js';
 import { LoggingRepository } from 'src/repositories/logging.repository.js';
 import { ImmichReadStream } from 'src/repositories/storage.repository.js';
-import {
-  ImmichRedirectResponse,
-  ImmichStreamResponse,
-  runWithResponseSignal,
-  sendBackendResponse,
-} from 'src/s3/media-response.js';
+import { BackendMediaResponse, runWithResponseSignal, sendBackendResponse } from 'src/s3/media-response.js';
 import { onRouteError } from 'src/utils/logger.js';
 
 export function getFileNameWithoutExtension(path: string): string {
@@ -41,8 +36,8 @@ export class ImmichFileResponse {
   }
 }
 
-// fork: a storage backend may answer with a redirect or a stream instead of a disk file (FORK.md)
-export type ImmichMediaResponse = ImmichFileResponse | ImmichRedirectResponse | ImmichStreamResponse;
+// fork: a storage backend may answer with a redirect, a stream or a 416 instead of a disk file (FORK.md)
+export type ImmichMediaResponse = ImmichFileResponse | BackendMediaResponse;
 
 type SendFile = Parameters<Response['sendFile']>;
 type SendFileOptions = SendFile[1];
@@ -70,7 +65,7 @@ export const sendFile = async (
     const { result, signal } = runWithResponseSignal(res, handler);
     responseSignal = signal;
     const media = await result;
-    if (sendBackendResponse(res, media, cacheControlHeaders)) {
+    if (sendBackendResponse(res, media, cacheControlHeaders, logger)) {
       return;
     }
     const file = media as ImmichFileResponse;
@@ -96,10 +91,7 @@ export const sendFile = async (
     }
     const { canWrite } = onRouteError(undefined, res, error, logger);
     if (canWrite) {
-      // fork: an unsatisfiable Range on an S3 proxy read stays a 416
-      const isRangeError =
-        error instanceof HttpException && error.getStatus() === HttpStatus.REQUESTED_RANGE_NOT_SATISFIABLE;
-      next(isRangeError ? error : new NotFoundException());
+      next(new NotFoundException());
     }
   }
 };

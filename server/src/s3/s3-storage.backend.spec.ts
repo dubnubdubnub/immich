@@ -1,7 +1,9 @@
 import { GetObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { existsSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { PassThrough, Readable, Writable } from 'node:stream';
 import { Mock, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CacheControl } from 'src/enum.js';
@@ -72,6 +74,15 @@ vi.mock('@aws-sdk/lib-storage', () => ({
 }));
 
 const quietBody = () => new Readable({ read() {} });
+
+// an S3 body cut off after its first chunk
+const failingBody = () =>
+  Readable.from(
+    (function* () {
+      yield Buffer.from('partial');
+      throw new Error('socket hang up');
+    })(),
+  );
 
 // a GetObject that only settles by being aborted, like a slow S3 response the client gives up on
 const abortableSend = (_command: unknown, { abortSignal }: { abortSignal: AbortSignal }) =>
@@ -818,18 +829,25 @@ describe('S3StorageBackend', () => {
         message: 'The requested range is not satisfiable',
         $metadata: { httpStatusCode: 416 },
       };
-      proxyClient.send.mockRejectedValueOnce(invalidRange).mockResolvedValueOnce({
-        Body: Readable.from([Buffer.from('second')]),
-        ContentLength: 6,
-      });
+      proxyClient.send
+        .mockRejectedValueOnce(invalidRange)
+        // the HeadObject that gives the 416 its size
+        .mockResolvedValueOnce({ ContentLength: 1_048_576 })
+        .mockResolvedValueOnce({
+          Body: Readable.from([Buffer.from('second')]),
+          ContentLength: 6,
+        });
 
-      await expect(
-        proxyBackend.getServeStrategy('upload/user1/video.mp4', {
+      const error = await proxyBackend
+        .getServeStrategy('upload/user1/video.mp4', {
           contentType: 'video/mp4',
           cacheControl: CacheControl.PrivateWithCache,
           range: 'bytes=999999999-',
-        }),
-      ).rejects.toBeInstanceOf(RangeNotSatisfiableError);
+        })
+        .catch((error_) => error_);
+      expect(error).toBeInstanceOf(RangeNotSatisfiableError);
+      expect(error.size).toBe(1_048_576);
+      expect(inputsOf('HeadObjectCommand')).toEqual([{ Bucket: 'test-bucket', Key: 'upload/user1/video.mp4' }]);
 
       // the limiter slot must have been released, otherwise this second read would never start
       const second = await proxyBackend.getServeStrategy('upload/user1/other.mp4', {
@@ -837,8 +855,92 @@ describe('S3StorageBackend', () => {
         cacheControl: CacheControl.PrivateWithCache,
       });
       expect(second.type).toBe('stream');
-      expect(proxyClient.send).toHaveBeenCalledTimes(2);
+      // GetObject (416), HeadObject (size), GetObject
+      expect(proxyClient.send).toHaveBeenCalledTimes(3);
     });
+
+    it.each(['bytes=abc', 'bytes=5-2', 'bytes=0-1,4-5', 'items=0-4', 'bytes=', 'bytes=-'])(
+      'should ignore the malformed range %s and read the whole object, not forward it to S3',
+      async (range) => {
+        const proxyBackend = new S3StorageBackend({
+          bucket: 'test-bucket',
+          region: 'us-east-1',
+          presignedUrlExpiry: 3600,
+          serveMode: 'proxy' as const,
+        });
+        mockSend.mockResolvedValueOnce({ Body: Readable.from([Buffer.from('whole')]), ContentLength: 5 });
+
+        const strategy = await proxyBackend.getServeStrategy('upload/user1/video.mp4', {
+          contentType: 'video/mp4',
+          cacheControl: CacheControl.PrivateWithCache,
+          range,
+        });
+
+        expect(inputsOf('GetObjectCommand')).toEqual([
+          { Bucket: 'test-bucket', Key: 'upload/user1/video.mp4', Range: undefined },
+        ]);
+        expect(strategy).toMatchObject({ type: 'stream', length: 5 });
+        expect((strategy as { contentRange?: string }).contentRange).toBeUndefined();
+        if (strategy.type === 'stream') {
+          strategy.stream.destroy();
+        }
+      },
+    );
+
+    it('should relay the ETag and Last-Modified of a proxied object', async () => {
+      const proxyBackend = new S3StorageBackend({
+        bucket: 'test-bucket',
+        region: 'us-east-1',
+        presignedUrlExpiry: 3600,
+        serveMode: 'proxy' as const,
+      });
+      const lastModified = new Date('2026-01-02T03:04:05Z');
+      mockSend.mockResolvedValueOnce({
+        Body: Readable.from([]),
+        ContentLength: 0,
+        ETag: '"abc"',
+        LastModified: lastModified,
+      });
+
+      const strategy = await proxyBackend.getServeStrategy('upload/user1/a.jpg', {
+        contentType: 'image/jpeg',
+        cacheControl: CacheControl.PrivateWithCache,
+      });
+
+      expect(strategy).toMatchObject({ type: 'stream', etag: '"abc"', lastModified });
+    });
+
+    it.each(['proxy', 'redirect'] as const)(
+      'should answer a HEAD with HeadObject in %s mode, without reading the body or taking a read slot',
+      async (serveMode) => {
+        const headBackend = new S3StorageBackend({
+          bucket: 'test-bucket',
+          region: 'us-east-1',
+          presignedUrlExpiry: 3600,
+          serveMode,
+          proxyReadConcurrency: 1,
+        });
+        mockSend.mockResolvedValue({ ContentLength: 42, ETag: '"e"' });
+
+        const strategies = await Promise.all(
+          [1, 2].map(() =>
+            headBackend.getServeStrategy('upload/user1/video.mp4', {
+              contentType: 'video/mp4',
+              cacheControl: CacheControl.PrivateWithCache,
+              range: 'bytes=0-1',
+              head: true,
+            }),
+          ),
+        );
+
+        for (const strategy of strategies) {
+          expect(strategy).toMatchObject({ type: 'stream', length: 42, etag: '"e"' });
+        }
+        expect(inputsOf('GetObjectCommand')).toEqual([]);
+        expect(inputsOf('HeadObjectCommand')).toHaveLength(2);
+        expect(getSignedUrl).not.toHaveBeenCalled();
+      },
+    );
 
     it('should ignore the range in redirect mode and leave it to S3', async () => {
       const strategy = await backend.getServeStrategy('upload/user1/video.mp4', {
@@ -1092,7 +1194,7 @@ describe('S3StorageBackend', () => {
 
       const { tempPath, cleanup } = await backend.downloadToTemp('key.jpg');
 
-      expect(tempPath).toContain('immich-');
+      expect(tempPath).toContain('immich-s3-staged-');
       expect(tempPath.endsWith('.jpg')).toBe(true);
 
       const content = await readFile(tempPath, 'utf8');
@@ -1108,8 +1210,32 @@ describe('S3StorageBackend', () => {
 
       const { tempPath, cleanup } = await backend.downloadToTemp('upload/admin/ab/cd/photo.ARW');
 
-      expect(tempPath).toMatch(/immich-[0-9a-f-]+\.ARW$/);
+      expect(tempPath).toMatch(/immich-s3-staged-[0-9a-f-]+\.ARW$/);
       await cleanup();
+    });
+
+    it.each([
+      ['fails mid-read', () => ({ Body: failingBody() })],
+      ['cannot be read at all', () => Promise.reject(new Error('NoSuchKey'))],
+    ])('leaves no temp file behind when the object %s', async (_case, response) => {
+      // a temp folder of its own (os.tmpdir() reads TMPDIR on every call), so nothing else writes there
+      const previous = process.env.TMPDIR;
+      const folder = mkdtempSync(join(tmpdir(), 'immich-staging-test-'));
+      process.env.TMPDIR = folder;
+      try {
+        mockSend.mockImplementationOnce(() => Promise.try(response));
+
+        await expect(backend.downloadToTemp('upload/admin/ab/cd/video.mp4')).rejects.toThrow();
+
+        expect(readdirSync(folder)).toEqual([]);
+      } finally {
+        if (previous === undefined) {
+          delete process.env.TMPDIR;
+        } else {
+          process.env.TMPDIR = previous;
+        }
+        rmSync(folder, { recursive: true, force: true });
+      }
     });
 
     it('falls back to .tmp when the key has no usable extension', async () => {
@@ -1123,25 +1249,6 @@ describe('S3StorageBackend', () => {
       expect(oddExt.tempPath.endsWith('.tmp')).toBe(true);
       await noExt.cleanup();
       await oddExt.cleanup();
-    });
-  });
-
-  describe('getReadableUrl', () => {
-    it('returns a presigned GET url for the key', async () => {
-      const url = await backend.getReadableUrl('upload/admin/ab/cd/video.mp4');
-
-      expect(url).toBe('https://bucket.s3.amazonaws.com/key?X-Amz-Signature=abc123');
-      expect(GetObjectCommand).toHaveBeenCalledWith(expect.objectContaining({ Key: 'upload/admin/ab/cd/video.mp4' }));
-    });
-
-    it('signs the probe url with a short expiry, not the client serve TTL', async () => {
-      // The backend is configured with presignedUrlExpiry: 3600 (client serving). This URL is
-      // consumed server-side within the request and is a bearer credential, so it must be
-      // short-lived to bound exposure if it ever reaches a log.
-      await backend.getReadableUrl('upload/admin/ab/cd/video.mp4');
-
-      const lastCall = vi.mocked(getSignedUrl).mock.calls.at(-1);
-      expect(lastCall?.[2]).toEqual(expect.objectContaining({ expiresIn: 60 }));
     });
   });
 

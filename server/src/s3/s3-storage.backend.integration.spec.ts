@@ -15,6 +15,7 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import { CacheControl } from 'src/enum.js';
 import { S3StorageBackend } from 'src/s3/s3-storage.backend.js';
 import { RangeNotSatisfiableError } from 'src/s3/storage-backend.interface.js';
+import { describeS3Integration } from 'test/s3/integration.js';
 
 // Points at a running S3-compatible server; `server/test/s3/garage.sh start` prints these for a local Garage.
 const s3Env = {
@@ -38,7 +39,7 @@ async function countKeysForPrefix(client: S3Client, bucket: string, prefix: stri
   return count;
 }
 
-describe.skipIf(!s3Env.endpoint)('S3StorageBackend integration (Garage or any S3 endpoint)', () => {
+describeS3Integration('S3StorageBackend integration (Garage or any S3 endpoint)', () => {
   let backend: S3StorageBackend;
   const { bucket, endpoint, region, accessKeyId, secretAccessKey } = s3Env;
 
@@ -311,8 +312,44 @@ describe.skipIf(!s3Env.endpoint)('S3StorageBackend integration (Garage or any S3
       }
     });
 
-    it('should reject an unsatisfiable range', async () => {
-      await expect(readRange('bytes=9999-10000')).rejects.toBeInstanceOf(RangeNotSatisfiableError);
+    it('should reject an unsatisfiable range, naming the object size for the 416', async () => {
+      const error = await readRange('bytes=9999-10000').catch((error_) => error_);
+      expect(error).toBeInstanceOf(RangeNotSatisfiableError);
+      expect(error.size).toBe(body.length);
+    });
+
+    it('should serve the whole object for a malformed or reversed range instead of forwarding it', async () => {
+      for (const range of ['bytes=abc', 'bytes=5-2', 'bytes=0-1,4-5', 'items=0-4']) {
+        const { content, contentRange } = await readRange(range);
+        expect(content).toBe(body);
+        expect(contentRange).toBeUndefined();
+      }
+    });
+
+    it('should relay the ETag and Last-Modified of the object', async () => {
+      const { etag, lastModified } = await readRange('bytes=0-4');
+      expect(etag).toMatch(/^".+"$/);
+      expect(lastModified).toBeInstanceOf(Date);
+    });
+
+    it('should answer HEAD from HeadObject, with an empty body, even in redirect mode', async () => {
+      for (const serving of [proxyBackend, backend]) {
+        const strategy = await serving.getServeStrategy('test/proxy-range.txt', {
+          contentType: 'text/plain',
+          cacheControl: CacheControl.PrivateWithCache,
+          range: 'bytes=0-4',
+          head: true,
+        });
+        expect(strategy).toMatchObject({ type: 'stream', length: body.length });
+        if (strategy.type !== 'stream') {
+          throw new Error('expected a stream');
+        }
+        const chunks: Buffer[] = [];
+        for await (const chunk of strategy.stream) {
+          chunks.push(Buffer.from(chunk));
+        }
+        expect(Buffer.concat(chunks).length).toBe(0);
+      }
     });
   });
 
@@ -471,16 +508,6 @@ describe.skipIf(!s3Env.endpoint)('S3StorageBackend integration (Garage or any S3
       } finally {
         await cleanup();
       }
-    });
-
-    it('serves a presigned readable URL that plain HTTP (ffprobe) can fetch', async () => {
-      const content = Buffer.from('probe me');
-      await backend.put('garage/probe.txt', content);
-
-      const url = await backend.getReadableUrl('garage/probe.txt');
-      const response = await fetch(url);
-      expect(response.status).toBe(200);
-      expect(Buffer.from(await response.arrayBuffer()).equals(content)).toBe(true);
     });
   });
 });

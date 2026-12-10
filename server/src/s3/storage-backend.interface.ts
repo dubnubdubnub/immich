@@ -9,7 +9,11 @@ the HTTP layer can answer 416 instead of masking it as a 404. Kept here (and
 not as a Nest `HttpException`) so backends stay free of HTTP framework types.
 */
 export class RangeNotSatisfiableError extends Error {
-  constructor(key: string) {
+  /** @param size the object's size, which the 416 response reports in its Content-Range header */
+  constructor(
+    key: string,
+    public readonly size: number,
+  ) {
     super(`Requested range is not satisfiable for ${key}`);
     this.name = 'RangeNotSatisfiableError';
   }
@@ -21,13 +25,14 @@ export type ServeOptions = {
   fileName?: string;
   disposition?: ContentDisposition;
   /**
-  The client's raw `Range` header, forwarded verbatim: S3 resolves `bytes=a-b`,
-  `bytes=a-` and `bytes=-n` for us, so nothing here parses it. Only the S3 proxy
-  strategy reads this — the disk backend ignores it because express' `sendFile`
-  already honors the request's own `Range`, and the S3 redirect strategy ignores
-  it because the client replays the header to S3 on the presigned URL.
+  The client's raw `Range` header. The S3 proxy strategy forwards a single well-formed byte range (`bytes=a-b`,
+  `bytes=a-`, `bytes=-n`) and ignores anything else (a full 200, as RFC 9110 allows), so S3 never sees a malformed
+  header. The disk backend ignores it because express' `sendFile` already honors the request's own `Range`, and the
+  S3 redirect strategy ignores it because the client replays the header to S3 on the presigned URL.
   */
   range?: string;
+  /** A HEAD request: answer with the object's headers only, without reading (or redirecting to) its body. */
+  head?: boolean;
   /** Stream through the API even when the backend would redirect: set for clients a redirect would leak a credential from. */
   proxy?: boolean;
   /**
@@ -42,7 +47,14 @@ export type ServeStrategy =
   | { type: 'file'; path: string }
   | { type: 'redirect'; url: string }
   /** `contentRange` is set only when the backend honored a requested range, and drives the 206 response. */
-  | { type: 'stream'; stream: Readable; length?: number; contentRange?: string };
+  | {
+      type: 'stream';
+      stream: Readable;
+      length?: number;
+      contentRange?: string;
+      etag?: string;
+      lastModified?: Date;
+    };
 
 export interface StorageBackend {
   /** Write content to the given key */
@@ -92,16 +104,9 @@ export interface StorageBackend {
   getServeStrategy(key: string, options: ServeOptions): Promise<ServeStrategy>;
 
   /**
-  A path or URL that external tools (ffmpeg/ffprobe) can read directly,
-  without downloading the object first. Disk returns a filesystem path;
-  S3 returns a presigned URL.
-  */
-  getReadableUrl(key: string): Promise<string>;
-
-  /**
   Download content to a local temp file for processing by tools
   that require filesystem paths (ffmpeg, sharp, exiftool).
-  Returns the temp path and a cleanup function.
+  Returns the temp path and a cleanup function; a failed download leaves no temp file behind.
   For disk backend, returns the real path with a no-op cleanup.
   */
   downloadToTemp(key: string): Promise<{ tempPath: string; cleanup: () => Promise<void> }>;

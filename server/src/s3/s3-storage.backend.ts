@@ -19,26 +19,20 @@ import {
 } from '@aws-sdk/client-s3';
 import { Upload } from '@aws-sdk/lib-storage';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
-import { randomUUID } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
 import { unlink } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { extname, join } from 'node:path';
+import { extname } from 'node:path';
 import { Readable, Transform, addAbortSignal, pipeline as pipelineCallback } from 'node:stream';
 import { buffer } from 'node:stream/consumers';
 import { pipeline } from 'node:stream/promises';
 import { getContentDispositionHeader } from 'src/s3/media-response.js';
+import { newStagedFilePath } from 'src/s3/staging.js';
 import {
   RangeNotSatisfiableError,
   ServeOptions,
   ServeStrategy,
   StorageBackend,
 } from 'src/s3/storage-backend.interface.js';
-
-// getReadableUrl backs server-side, download-free probing (ffprobe) that completes within the
-// request. Its URL is a bearer credential, so it gets a much shorter expiry than the client-facing
-// presignedUrlExpiry — a long TTL only widens exposure if the URL ever reaches a log.
-const READABLE_URL_EXPIRY_SECONDS = 60;
 
 // How long a proxied read may go without passing data on before it is destroyed. When the
 // client stops reading (a browser that has buffered ahead), backpressure pauses the S3 socket,
@@ -71,6 +65,25 @@ const toCopySource = (bucket: string, key: string) =>
     .join('/')}`;
 
 const S3_STORAGE_CLASSES = new Set<string>(Object.values(StorageClass));
+
+const SINGLE_BYTE_RANGE = /^bytes=(?:(\d+)-(\d*)|-(\d+))$/;
+
+/**
+The client's `Range` header if it is one well-formed byte range (`bytes=a-b` with a <= b, `bytes=a-`, `bytes=-n`),
+else undefined: a malformed header, another unit or a multi-range request is ignored and the whole object served
+(RFC 9110 §14.2 lets a server ignore Range), instead of being forwarded for S3 to interpret.
+*/
+export const toSingleByteRange = (range?: string): string | undefined => {
+  const match = range?.trim().match(SINGLE_BYTE_RANGE);
+  if (!match) {
+    return undefined;
+  }
+  const [, start, end] = match;
+  if (start !== undefined && end !== '' && BigInt(start) > BigInt(end)) {
+    return undefined;
+  }
+  return match[0];
+};
 
 /**
 The storage class a copy is given. A copy is written in STANDARD unless told otherwise, which would undo the
@@ -184,7 +197,14 @@ export class S3StorageBackend implements StorageBackend {
     key: string,
     range?: string,
     abortSignal?: AbortSignal,
-  ): Promise<{ stream: Readable; contentType?: string; length?: number; contentRange?: string }> {
+  ): Promise<{
+    stream: Readable;
+    contentType?: string;
+    length?: number;
+    contentRange?: string;
+    etag?: string;
+    lastModified?: Date;
+  }> {
     let response: GetObjectCommandOutput;
     try {
       response = await this.client.send(new GetObjectCommand({ Bucket: this.bucket, Key: key, Range: range }), {
@@ -192,7 +212,9 @@ export class S3StorageBackend implements StorageBackend {
       });
     } catch (error: any) {
       if (range && (error.name === 'InvalidRange' || error.$metadata?.httpStatusCode === 416)) {
-        throw new RangeNotSatisfiableError(key);
+        // the 416 names the object's size (Content-Range: bytes */<size>), which the error response does not carry
+        const { size } = await this.stat(key);
+        throw new RangeNotSatisfiableError(key, size);
       }
       throw error;
     }
@@ -202,6 +224,8 @@ export class S3StorageBackend implements StorageBackend {
       contentType: response.ContentType,
       length: response.ContentLength,
       contentRange: response.ContentRange,
+      etag: response.ETag,
+      lastModified: response.LastModified,
     };
   }
 
@@ -441,6 +465,22 @@ export class S3StorageBackend implements StorageBackend {
   }
 
   async getServeStrategy(key: string, options: ServeOptions): Promise<ServeStrategy> {
+    if (options.head) {
+      // HEAD: the headers a GET would send, from a HeadObject. Never a redirect: a presigned URL is signed for GET, so
+      // a client replaying HEAD on it would be refused. Range is ignored (a 200 with the full length is a valid
+      // answer to HEAD), and no read slot is taken because no body is opened.
+      const head = await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: key }), {
+        abortSignal: options.signal,
+      });
+      return {
+        type: 'stream',
+        stream: Readable.from([]),
+        length: head.ContentLength,
+        etag: head.ETag,
+        lastModified: head.LastModified,
+      };
+    }
+
     if (this.serveMode === 'proxy' || options.proxy) {
       const { signal } = options;
       // a client that already left takes no place in the queue
@@ -451,8 +491,19 @@ export class S3StorageBackend implements StorageBackend {
         signal?.throwIfAborted();
         // forward the client's Range to S3 and relay its partial response, so
         // <video> elements (which require 206) can stream and seek in proxy mode
-        const { stream, length, contentRange } = await this.getObject(key, options.range, signal);
-        return { type: 'stream', stream: this.holdSlotUntilClosed(stream, release, signal), length, contentRange };
+        const { stream, length, contentRange, etag, lastModified } = await this.getObject(
+          key,
+          toSingleByteRange(options.range),
+          signal,
+        );
+        return {
+          type: 'stream',
+          stream: this.holdSlotUntilClosed(stream, release, signal),
+          length,
+          contentRange,
+          etag,
+          lastModified,
+        };
       } catch (error) {
         release();
         throw error;
@@ -480,31 +531,29 @@ export class S3StorageBackend implements StorageBackend {
     return { type: 'redirect', url };
   }
 
-  async getReadableUrl(key: string): Promise<string> {
-    return getSignedUrl(this.client, new GetObjectCommand({ Bucket: this.bucket, Key: key }), {
-      expiresIn: READABLE_URL_EXPIRY_SECONDS,
-    });
-  }
-
   async downloadToTemp(key: string): Promise<{ tempPath: string; cleanup: () => Promise<void> }> {
     // Keep the key's extension: libvips picks its loader by extension, and RAW files are TIFF-shaped,
     // so a `.ARW` staged as `.tmp` goes to magickload and fails to decode.
     const extension = extname(key);
     const suffix = /^\.[A-Za-z0-9]{1,10}$/.test(extension) ? extension : '.tmp';
-    const tempPath = join(tmpdir(), `immich-${randomUUID()}${suffix}`);
-    const { stream } = await this.get(key);
-    const writeStream = createWriteStream(tempPath);
-    await pipeline(stream, writeStream);
-
-    return {
-      tempPath,
-      cleanup: async () => {
-        try {
-          await unlink(tempPath);
-        } catch {
-          // ignore cleanup errors
-        }
-      },
+    const tempPath = newStagedFilePath(suffix);
+    const cleanup = async () => {
+      try {
+        await unlink(tempPath);
+      } catch {
+        // already gone, or never created; anything left over is removed by the startup sweep (staging.ts)
+      }
     };
+
+    try {
+      const { stream } = await this.get(key);
+      await pipeline(stream, createWriteStream(tempPath));
+    } catch (error) {
+      // a failed or partial download must not stay behind in the temp folder
+      await cleanup();
+      throw error;
+    }
+
+    return { tempPath, cleanup };
   }
 }
