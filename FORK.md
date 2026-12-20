@@ -238,7 +238,8 @@ test/s3/garage.sh stop
 ```
 
 CI (`s3-image.yml`, every action pinned to a commit SHA) runs `fork/check-surface.sh`, format, lint, typecheck, the
-s3 specs and then the whole unit suite with Garage (`IMMICH_TEST_S3_REQUIRED=1`) before building the image.
+upstream metadata and telemetry medium tests with disposable Postgres, the S3 specs and the
+whole unit suite with Garage (`IMMICH_TEST_S3_REQUIRED=1`) before building the image.
 
 ## Rebase procedure (new upstream release)
 

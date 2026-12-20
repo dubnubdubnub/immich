@@ -77,6 +77,15 @@ jobs:
           pnpm run lint
           pnpm run check
 
+      # The default unit suite excludes the upstream v3.4.3 regression cases.
+      # Use the upstream Testcontainers setup on this hosted runner.
+      - name: Metadata and telemetry regressions
+        working-directory: server
+        run: |
+          pnpm run test:medium --run \
+            test/medium/specs/repositories/metadata.repository.spec.ts \
+            test/medium/specs/repositories/telemetry.repository.spec.ts
+
       - name: S3 specs (Garage required, so a missing endpoint fails instead of skipping)
         working-directory: server
         env:
@@ -175,32 +184,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute tags
+      - name: Create manifest list
         id: tags
+        working-directory: ${{ runner.temp }}/digests
         env:
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
           SHA: ${{ github.sha }}
         run: |
+          set -euo pipefail
           if [ "$REF_TYPE" = "tag" ]; then
-            echo "args=-t ${IMAGE}:${REF_NAME} -t ${IMAGE}:${SHA}" >> "$GITHUB_OUTPUT"
-            echo "primary=${IMAGE}:${REF_NAME}" >> "$GITHUB_OUTPUT"
+            primary="${IMAGE}:${REF_NAME}"
+            tags=(-t "$primary" -t "${IMAGE}:${SHA}")
           else
-            echo "args=-t ${IMAGE}:test-${SHA}" >> "$GITHUB_OUTPUT"
-            echo "primary=${IMAGE}:test-${SHA}" >> "$GITHUB_OUTPUT"
+            primary="${IMAGE}:test-${SHA}"
+            tags=(-t "$primary")
           fi
-
-      - name: Create manifest list
-        working-directory: ${{ runner.temp }}/digests
-        env:
-          TAG_ARGS: ${{ steps.tags.outputs.args }}
-        run: |
-          # shellcheck disable=SC2086
-          docker buildx imagetools create $TAG_ARGS $(printf "${IMAGE}@sha256:%s " *)
+          sources=()
+          for digest in *; do
+            [[ -f "$digest" && "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+            sources+=("${IMAGE}@sha256:${digest}")
+          done
+          [[ ${#sources[@]} -eq 2 ]]
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          echo "primary=$primary" >> "$GITHUB_OUTPUT"
 
       - name: Report image
         env:
           PRIMARY: ${{ steps.tags.outputs.primary }}
         run: |
+          set -euo pipefail
           docker buildx imagetools inspect "$PRIMARY"
+          docker buildx imagetools inspect "$PRIMARY" --raw |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
           echo "::notice::Pushed ${PRIMARY} (linux/amd64, linux/arm64)"
