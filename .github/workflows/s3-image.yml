@@ -37,7 +37,20 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      image_tag: ${{ steps.version.outputs.image_tag }}
     steps:
+      - name: Choose the image tag
+        id: version
+        run: |
+          set -euo pipefail
+          tag="test-${GITHUB_SHA}"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-s3[.][0-9]+$ ]]
+            tag="$GITHUB_REF_NAME"
+          fi
+          echo "image_tag=$tag" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -138,7 +151,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             BUILD_ID=${{ github.run_id }}
-            BUILD_IMAGE=${{ github.ref_type == 'tag' && github.ref_name || format('test-{0}', github.sha) }}
+            BUILD_IMAGE=${{ needs.test.outputs.image_tag }}
             BUILD_SOURCE_REF=${{ github.ref_name }}
             BUILD_SOURCE_COMMIT=${{ github.sha }}
           labels: |
@@ -165,7 +178,7 @@ jobs:
 
   merge:
     name: Push multi-arch manifest
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -188,17 +201,14 @@ jobs:
         id: tags
         working-directory: ${{ runner.temp }}/digests
         env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
+          IMAGE_TAG: ${{ needs.test.outputs.image_tag }}
         run: |
           set -euo pipefail
-          if [ "$REF_TYPE" = "tag" ]; then
-            primary="${IMAGE}:${REF_NAME}"
-            tags=(-t "$primary" -t "${IMAGE}:${SHA}")
-          else
-            primary="${IMAGE}:test-${SHA}"
-            tags=(-t "$primary")
+          [[ -n "$IMAGE_TAG" ]]
+          primary="${IMAGE}:${IMAGE_TAG}"
+          tags=(-t "$primary")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tags+=(-t "${IMAGE}:${GITHUB_SHA}")
           fi
           sources=()
           for digest in *; do
@@ -206,6 +216,8 @@ jobs:
             sources+=("${IMAGE}@sha256:${digest}")
           done
           [[ ${#sources[@]} -eq 2 ]]
+          docker buildx imagetools create --dry-run "${sources[@]}" |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
           docker buildx imagetools create "${tags[@]}" "${sources[@]}"
           echo "primary=$primary" >> "$GITHUB_OUTPUT"
 
