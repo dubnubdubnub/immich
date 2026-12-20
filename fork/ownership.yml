@@ -5,8 +5,8 @@ version: 1
 
 upstream:
   remote: https://github.com/immich-app/immich
-  base_tag: v3.4.2
-  base_commit: b6b4b80df113656bfa4872cab31c7319e89438a9
+  base_tag: v3.4.3
+  base_commit: 3cda48cf1587ab1d7bece6a52418bc78b4f98789
 
 ported_from:
   repo: https://github.com/open-noodle/gallery
