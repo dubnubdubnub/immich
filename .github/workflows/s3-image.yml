@@ -37,7 +37,20 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      image_tag: ${{ steps.version.outputs.image_tag }}
     steps:
+      - name: Choose the image tag
+        id: version
+        run: |
+          set -euo pipefail
+          tag="test-${GITHUB_SHA}"
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v[0-9]+[.][0-9]+[.][0-9]+-s3[.][0-9]+$ ]]
+            tag="$GITHUB_REF_NAME"
+          fi
+          echo "image_tag=$tag" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -76,6 +89,15 @@ jobs:
           pnpm run format
           pnpm run lint
           pnpm run check
+
+      # The default unit suite excludes the upstream v3.4.3 regression cases.
+      # Use the upstream Testcontainers setup on this hosted runner.
+      - name: Metadata and telemetry regressions
+        working-directory: server
+        run: |
+          pnpm run test:medium --run \
+            test/medium/specs/repositories/metadata.repository.spec.ts \
+            test/medium/specs/repositories/telemetry.repository.spec.ts
 
       - name: S3 specs (Garage required, so a missing endpoint fails instead of skipping)
         working-directory: server
@@ -129,7 +151,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             BUILD_ID=${{ github.run_id }}
-            BUILD_IMAGE=${{ github.ref_type == 'tag' && github.ref_name || format('test-{0}', github.sha) }}
+            BUILD_IMAGE=${{ needs.test.outputs.image_tag }}
             BUILD_SOURCE_REF=${{ github.ref_name }}
             BUILD_SOURCE_COMMIT=${{ github.sha }}
           labels: |
@@ -156,7 +178,7 @@ jobs:
 
   merge:
     name: Push multi-arch manifest
-    needs: build
+    needs: [test, build]
     runs-on: ubuntu-latest
     permissions:
       packages: write
@@ -175,32 +197,36 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute tags
-        id: tags
-        env:
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
-          SHA: ${{ github.sha }}
-        run: |
-          if [ "$REF_TYPE" = "tag" ]; then
-            echo "args=-t ${IMAGE}:${REF_NAME} -t ${IMAGE}:${SHA}" >> "$GITHUB_OUTPUT"
-            echo "primary=${IMAGE}:${REF_NAME}" >> "$GITHUB_OUTPUT"
-          else
-            echo "args=-t ${IMAGE}:test-${SHA}" >> "$GITHUB_OUTPUT"
-            echo "primary=${IMAGE}:test-${SHA}" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Create manifest list
+        id: tags
         working-directory: ${{ runner.temp }}/digests
         env:
-          TAG_ARGS: ${{ steps.tags.outputs.args }}
+          IMAGE_TAG: ${{ needs.test.outputs.image_tag }}
         run: |
-          # shellcheck disable=SC2086
-          docker buildx imagetools create $TAG_ARGS $(printf "${IMAGE}@sha256:%s " *)
+          set -euo pipefail
+          [[ -n "$IMAGE_TAG" ]]
+          primary="${IMAGE}:${IMAGE_TAG}"
+          tags=(-t "$primary")
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tags+=(-t "${IMAGE}:${GITHUB_SHA}")
+          fi
+          sources=()
+          for digest in *; do
+            [[ -f "$digest" && "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+            sources+=("${IMAGE}@sha256:${digest}")
+          done
+          [[ ${#sources[@]} -eq 2 ]]
+          docker buildx imagetools create --dry-run "${sources[@]}" |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
+          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+          echo "primary=$primary" >> "$GITHUB_OUTPUT"
 
       - name: Report image
         env:
           PRIMARY: ${{ steps.tags.outputs.primary }}
         run: |
+          set -euo pipefail
           docker buildx imagetools inspect "$PRIMARY"
+          docker buildx imagetools inspect "$PRIMARY" --raw |
+            jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
           echo "::notice::Pushed ${PRIMARY} (linux/amd64, linux/arm64)"

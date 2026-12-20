@@ -1,13 +1,13 @@
 # dubnubdubnub/immich — `s3` branch
 
-A thin fork of [Immich](https://github.com/immich-app/immich) **v3.4.2** that stores photo originals in an
+A thin fork of [Immich](https://github.com/immich-app/immich) **v3.4.3** that stores photo originals in an
 S3-compatible bucket (built and tested against [Garage](https://garagehq.deuxfleurs.fr/)) while thumbnails, encoded
 videos, profile images and database backups can stay on local disk. Everything else is upstream Immich: same
 database schema, same web/mobile apps, same machine-learning image.
 
 - Image: `ghcr.io/dubnubdubnub/immich-server-s3:<tag>` (linux/amd64 + linux/arm64), built by
   [`.github/workflows/s3-image.yml`](.github/workflows/s3-image.yml) when a `v<upstream>-s3.<n>` tag is pushed.
-- Machine learning: use upstream `ghcr.io/immich-app/immich-machine-learning:v3.4.2` unchanged.
+- Machine learning: use upstream `ghcr.io/immich-app/immich-machine-learning:v3.4.3` unchanged.
 - License: AGPL-3.0, like upstream. This public repository is the corresponding source (AGPL §13).
 
 ## Credit
@@ -238,12 +238,13 @@ test/s3/garage.sh stop
 ```
 
 CI (`s3-image.yml`, every action pinned to a commit SHA) runs `fork/check-surface.sh`, format, lint, typecheck, the
-s3 specs and then the whole unit suite with Garage (`IMMICH_TEST_S3_REQUIRED=1`) before building the image.
+upstream metadata and telemetry medium tests with disposable Postgres, the S3 specs and the
+whole unit suite with Garage (`IMMICH_TEST_S3_REQUIRED=1`) before building the image.
 
 ## Rebase procedure (new upstream release)
 
 1. `git fetch upstream --tags && git switch s3 && git switch -c rebase/vX.Y.Z`
-2. `git rebase --onto vX.Y.Z v3.4.2` (use the previous base tag from `fork/ownership.yml`). Resolve conflicts hunk by
+2. `git rebase --onto vX.Y.Z v3.4.3` (use the previous base tag from `fork/ownership.yml`). Resolve conflicts hunk by
    hunk — every fork hunk is a `fork:` comment plus a few lines; the logic lives in `server/src/s3/`.
    For `pnpm-lock.yaml` take upstream's version and re-run `pnpm --filter immich... install`.
 3. Re-audit new upstream code that reads or serves stored paths (`grep -rn "originalPath\|ImmichFileResponse\|
